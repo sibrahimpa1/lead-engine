@@ -158,6 +158,12 @@ edited score and a customer still in a sequence.
 
 ![Sequences](docs/screenshots/sequences.png)
 
+![A sequence stopped by a reply](docs/screenshots/sequence-stopped.png)
+
+![CRM health](docs/screenshots/reconcile.png)
+
+![Operations](docs/screenshots/operations.png)
+
 ```bash
 pip install "fastapi<0.130" "uvicorn<0.40"
 LEADS_SERVICE=1 uvicorn leadengine.api:app          # or: docker compose up
