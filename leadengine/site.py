@@ -72,7 +72,7 @@ code{font:13px ui-monospace,Menlo,monospace;background:var(--code);padding:1px 5
 .q-active{background:var(--accent-soft);color:var(--accent)}.q-stopped{background:#eee;color:#555}.q-awaiting{background:var(--warn-soft);color:var(--warn)}.q-completed{background:var(--ok-soft);color:var(--ok)}
 .q-open{background:var(--warn-soft);color:var(--warn)}.q-fixed{background:var(--ok-soft);color:var(--ok)}.q-done{background:var(--ok-soft);color:var(--ok)}.q-dead{background:var(--bad-soft);color:var(--bad)}.q-dropped{background:#eee;color:#555}
 .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.step{border:1px solid var(--line);border-radius:12px;padding:12px;background:#fcfbf8}.step .mail{font-size:13px;max-height:220px;overflow:auto}
-.ops2{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:18px;align-items:start}.mono{font:12.5px ui-monospace,Menlo,monospace}
+.ops2{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:18px;align-items:start}.mono{font:12.5px ui-monospace,Menlo,monospace}
 .seqbar{display:flex;gap:4px}.seqbar i{width:22px;height:8px;border-radius:4px;background:#e4e1d8}.seqbar i.sent{background:var(--ok)}.seqbar i.scheduled{background:var(--accent)}.seqbar i.failed{background:var(--bad)}.seqbar i.queued{background:var(--warn)}
 .ok{color:var(--ok);font-weight:650}.bad{color:var(--bad);font-weight:650}
 @media (max-width:900px){.steps,.ops2{grid-template-columns:1fr}}
@@ -177,7 +177,7 @@ function reconcile(){
   <p class="note">The customer found in a running sequence was stopped by the sales manager before the next step went out.</p>`}
 function fix(id){FX[id]=1;try{localStorage.setItem("le-fix",JSON.stringify(FX))}catch(e){}render()}
 function ops(){
-  const jobs=O.jobs.map(j=>`<tr><td class="mono">${j.id}</td><td>${esc(j.kind)}</td><td>${qp(j.status)}</td><td class="n">${j.attempts}</td><td class="src mono">${esc(JSON.stringify(j.payload))}</td><td class="src">${esc(j.last_error||"")}</td></tr>`).join("");
+  const jobs=O.jobs.map(j=>`<tr><td class="mono">${j.id}</td><td>${esc(j.kind)}</td><td>${qp(j.status)}</td><td class="n">${j.attempts}</td><td class="src" style="white-space:nowrap">${esc(j.payload.seq?j.payload.seq+" · step "+j.payload.n:j.payload.batch?"file "+j.payload.batch.slice(0,8):"all contacts")}</td><td class="src" style="word-break:break-word">${esc(j.last_error||"")}</td></tr>`).join("");
   const audit=O.audit.map(a=>`<tr><td>${esc(a.actor)}</td><td class="src">${esc(a.role||"")}</td><td>${esc(a.action)}</td><td class="src">${esc(a.target||"")}</td><td class="src mono">${esc(JSON.stringify(a.detail))}</td></tr>`).join("");
   const roles=O.roles.roles;const matrix=Object.entries(O.roles.actions).map(([p,v])=>`<tr><td class="mono">${esc(p)}</td>${v.map(x=>`<td>${x?"✓":""}</td>`).join("")}</tr>`).join("");
   const integ=O.integrations.map(i=>`<tr><td><b>${esc(i.name)}</b></td><td>${esc(i.mode)}</td><td class="n">${i.calls}</td><td class="src">${esc(i.needs.join(", "))}</td></tr>`).join("");
@@ -187,7 +187,7 @@ function ops(){
   <div class="kpis"><div class="kpi"><b>${O.job_counts.done||0}</b><span>jobs done</span></div><div class="kpi"><b>${O.jobs.filter(j=>j.attempts>1&&j.status==="done").length}</b><span>recovered after a retry</span></div>
   <div class="kpi"><b>${O.job_counts.dead||0}</b><span>in the error queue</span></div><div class="kpi"><b>${O.job_counts.dropped||0}</b><span>dropped by RevOps</span></div>
   <div class="kpi"><b>${O.audit.filter(a=>a.action==="denied").length}</b><span>actions refused by role</span></div><div class="kpi"><b class="${O.audit_ok.ok?"ok":"bad"}">${O.audit_ok.ok?"intact":"broken"}</b><span>audit chain</span></div></div>
-  <div class="ops2"><div><h2>Jobs</h2><table><thead><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>Payload</th><th>Last error</th></tr></thead><tbody>${jobs}</tbody></table>
+  <div class="ops2"><div><h2>Jobs</h2><table><thead><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>For</th><th>Last error</th></tr></thead><tbody>${jobs}</tbody></table>
   <h2>Audit log</h2><table><thead><tr><th>Who</th><th>Role</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody>${audit}</tbody></table></div>
   <div><h2>Roles</h2><table><thead><tr><th>Permission</th>${roles.map(r=>`<th>${esc(r)}</th>`).join("")}</tr></thead><tbody>${matrix}</tbody></table>
   <h2>Integrations</h2><table><thead><tr><th>Adapter</th><th>Mode</th><th>Calls</th><th>Live needs</th></tr></thead><tbody>${integ}</tbody></table>
