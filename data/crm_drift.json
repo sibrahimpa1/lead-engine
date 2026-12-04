@@ -1,0 +1,61 @@
+{
+ "note": "Contacts other people created in the CRM by hand, used by the reconciliation report. Synthetic.",
+ "contacts": [
+  {
+   "id": "C-8801",
+   "email": "grace@marrowsoft.example",
+   "firstname": "Grace",
+   "lastname": "Lin",
+   "company_domain": "marrowsoft.example",
+   "owner": "amira",
+   "lifecycle": "lead"
+  },
+  {
+   "id": "C-8802",
+   "email": "h.berg@vantor.example",
+   "firstname": "Henrik",
+   "lastname": "Berg",
+   "company_domain": "vantor.example",
+   "owner": "nils",
+   "lifecycle": "opportunity"
+  },
+  {
+   "id": "C-8803",
+   "email": "olivia@cartwheel.example",
+   "firstname": "Olivia",
+   "lastname": "Grant",
+   "company_domain": "cartwheel.example",
+   "owner": "",
+   "lifecycle": "lead"
+  },
+  {
+   "id": "C-8804",
+   "email": "sam.ortiz@marrowsoft.example",
+   "firstname": "Sam",
+   "lastname": "Ortiz",
+   "company_domain": "marrowsoft.example",
+   "owner": "luka",
+   "lifecycle": "lead"
+  }
+ ],
+ "companies": [
+  {
+   "id": "CO-701",
+   "domain": "cartwheel.example",
+   "name": "Cartwheel",
+   "owner": "jordan"
+  }
+ ],
+ "edits": [
+  {
+   "email": "grace.lin@marrowsoft.example",
+   "lead_score": "61",
+   "by": "hand edit in HubSpot"
+  },
+  {
+   "email": "pieter@harborline.example",
+   "lifecycle": "customer",
+   "by": "deal closed won by amira"
+  }
+ ]
+}

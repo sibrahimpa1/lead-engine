@@ -7,8 +7,23 @@ from pathlib import Path
 from .qualify import load_icp
 
 
+def ops_payload() -> dict:
+    """The service's state after the demo week (fake clock, so it is the same on every build)."""
+    from .platform.logs import RECENT
+    from .service import demo_run
+
+    RECENT.clear()
+    svc = demo_run()
+    snap = svc.snapshot()
+    for j in snap["jobs"]:
+        j["payload"] = {k: v for k, v in j["payload"].items() if k != "csv"}
+    snap["logs"] = [{k: v for k, v in line.items() if k != "ts"} for line in list(RECENT)[-80:]]
+    snap["sent"] = len(svc.adapters["gmail"].sent)
+    return snap
+
+
 def build(report: dict, out: Path) -> Path:
-    data = {"run1": report["first"], "run2": report["second"]["summary"], "icp": load_icp()}
+    data = {"run1": report["first"], "run2": report["second"]["summary"], "icp": load_icp(), "ops": ops_payload()}
     html = TEMPLATE.replace("/*__DATA__*/null", json.dumps(data, ensure_ascii=False).replace("</", "<\\/"))
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html, encoding="utf-8")
@@ -17,7 +32,7 @@ def build(report: dict, out: Path) -> Path:
 
 TEMPLATE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lead engine: demo</title>
+<title>Relay: sales and CRM automation for HubSpot</title>
 <style>
 :root{--bg:#f5f4f0;--panel:#fff;--ink:#16171d;--muted:#676459;--line:#e4e1d8;--accent:#0f62fe;--accent-soft:#e7efff;
 --ok:#15803d;--ok-soft:#e7f5ec;--warn:#a16207;--warn-soft:#fdf4dc;--bad:#b91c1c;--bad-soft:#fdeaea;--code:#f2f1ec}
@@ -52,11 +67,20 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}bu
 .reps{display:grid;grid-template-columns:repeat(5,1fr);gap:10px}.rep{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px}
 .rep b{display:block}.cap{height:10px;border-radius:5px;background:#ecebe5;overflow:hidden;margin:8px 0 4px}.cap i{display:block;height:100%;background:var(--accent)}
 code{font:13px ui-monospace,Menlo,monospace;background:var(--code);padding:1px 5px;border-radius:5px}
+.sev-high{background:var(--bad-soft);color:var(--bad)}.sev-medium{background:var(--warn-soft);color:var(--warn)}.sev-low{background:#eee;color:#555}
+.q-sent{background:var(--ok-soft);color:var(--ok)}.q-scheduled{background:var(--accent-soft);color:var(--accent)}.q-cancelled{background:#eee;color:#666}.q-failed{background:var(--bad-soft);color:var(--bad)}.q-queued{background:var(--warn-soft);color:var(--warn)}
+.q-active{background:var(--accent-soft);color:var(--accent)}.q-stopped{background:#eee;color:#555}.q-awaiting{background:var(--warn-soft);color:var(--warn)}.q-completed{background:var(--ok-soft);color:var(--ok)}
+.q-open{background:var(--warn-soft);color:var(--warn)}.q-fixed{background:var(--ok-soft);color:var(--ok)}.q-done{background:var(--ok-soft);color:var(--ok)}.q-dead{background:var(--bad-soft);color:var(--bad)}.q-dropped{background:#eee;color:#555}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.step{border:1px solid var(--line);border-radius:12px;padding:12px;background:#fcfbf8}.step .mail{font-size:13px;max-height:220px;overflow:auto}
+.ops2{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:18px;align-items:start}.mono{font:12.5px ui-monospace,Menlo,monospace}
+.seqbar{display:flex;gap:4px}.seqbar i{width:22px;height:8px;border-radius:4px;background:#e4e1d8}.seqbar i.sent{background:var(--ok)}.seqbar i.scheduled{background:var(--accent)}.seqbar i.failed{background:var(--bad)}.seqbar i.queued{background:var(--warn)}
+.ok{color:var(--ok);font-weight:650}.bad{color:var(--bad);font-weight:650}
+@media (max-width:900px){.steps,.ops2{grid-template-columns:1fr}}
 @media (max-width:900px){.kpis{grid-template-columns:repeat(2,1fr)}.grid,.reps{grid-template-columns:1fr}main{padding:18px 16px 40px}header{padding:12px 16px}.hide-sm{display:none}}
 </style></head><body>
 <div class="banner">Demo on synthetic data: made-up companies and people on .example domains, a fake HubSpot, recorded email drafts</div>
-<header><div class="brand">Lead engine<small>Dedupe, enrich, score, route, write to the CRM, draft the first email</small></div>
-<nav id="nav"><a href="#inbox">Inbox</a><a href="#approvals">Approvals</a><a href="#routing">Routing</a><a href="#runs">Idempotency</a></nav></header>
+<header><div class="brand">Relay<small>Sales and CRM automation for HubSpot: capture, score, route, sequence, reconcile</small></div>
+<nav id="nav"><a href="#inbox">Inbox</a><a href="#approvals">Approvals</a><a href="#routing">Routing</a><a href="#runs">Idempotency</a><a href="#sequences">Sequences</a><a href="#reconcile">CRM health</a><a href="#ops">Operations</a></nav></header>
 <main id="app"></main>
 <script>
 const D=/*__DATA__*/null;const R=D.run1.results,S=D.run1.summary;
@@ -115,9 +139,63 @@ function runs(){
   return `<h1>Safe to run twice</h1><p class="lede">The same batch was run twice against the same CRM. Upserts key on the canonical email and send only fields that changed, so the second run writes nothing. Existing owners are never overwritten.</p>
   <table><thead><tr><th>Run</th><th>Created</th><th>Updated</th><th>No change</th></tr></thead><tbody><tr><td>First run</td><td class="n">${a.create}</td><td class="n">${a.update}</td><td class="n">${a.noop}</td></tr><tr><td>Same batch again</td><td class="n">${b.create}</td><td class="n">${b.update}</td><td class="n">${b.noop}</td></tr></tbody></table>
   <h2>Duplicates caught</h2><table><thead><tr><th>Kept</th><th>Merged rows and why</th></tr></thead><tbody>${R.filter(r=>r.merge_reasons.length).map(r=>`<tr><td><a href="#lead/${r.id}">${r.id}</a></td><td>${r.merge_reasons.map(esc).join("<br>")}</td></tr>`).join("")}</tbody></table>`}
+
+const O=D.ops;const qp=s=>{const k=String(s).split(":")[0].split(" ")[0];return `<span class="pill q-${esc(k)}">${esc(s)}</span>`};
+const user=u=>(O.users[u]||{name:u}).name;
+const SQ={};try{Object.assign(SQ,JSON.parse(localStorage.getItem("le-seq")||"{}"))}catch(e){}
+function seqState(q){return SQ[q.lead]||q.state}
+function sequences(){
+  const rows=O.sequences.map(q=>`<tr class="click" onclick="location.hash='#seq/${q.lead}'"><td><a href="#seq/${q.lead}">${q.lead}</a></td><td><b>${esc(q.name)}</b><div class="src">${esc(q.company)}</div></td>
+   <td>${esc(user(q.owner))}</td><td><div class="seqbar">${q.steps.map(s=>`<i class="${s.state}" title="step ${s.n}: ${s.state}"></i>`).join("")}</div></td>
+   <td class="src">${esc(q.steps[0].local)}</td><td>${qp(seqState(q))}</td></tr>`).join("");
+  const by=k=>O.sequences.filter(q=>seqState(q).startsWith(k)).length;
+  return `<h1>Follow-up sequences</h1><p class="lede">Each approved lead gets a three-step sequence: the approved first email, a follow-up on business day 3 and a short last note on day 7. Code sets every send time (09:30 in the lead's timezone, weekends and holidays skipped, never more than a rep's daily cap) and a reply, a booked meeting, an unsubscribe or a bounce stops it at once.</p>
+  <div class="kpis"><div class="kpi"><b>${O.sequences.length}</b><span>sequences drafted</span></div><div class="kpi"><b>${by("active")}</b><span>running</span></div><div class="kpi"><b>${by("stopped")}</b><span>stopped by an event</span></div>
+  <div class="kpi"><b>${by("awaiting")}</b><span>waiting for approval</span></div><div class="kpi"><b>${O.sent}</b><span>emails sent, each once</span></div><div class="kpi"><b>${O.settings.daily_cap}</b><span>daily cap per rep now</span></div></div>
+  <table><thead><tr><th>Lead</th><th>Person</th><th>Owner</th><th>Steps</th><th>First send (local)</th><th>State</th></tr></thead><tbody>${rows}</tbody></table>
+  <p class="note">Signed webhooks from Gmail and Calendly stop sequences. An event with a wrong signature is refused and written to the audit log.</p>`}
+function seq(id){
+  const q=O.sequences.find(x=>x.lead===id);if(!q)return "<p>Unknown sequence.</p>";const st=seqState(q);
+  const steps=q.steps.map(s=>`<div class="step"><div style="display:flex;justify-content:space-between"><b>Step ${s.n}</b>${qp(s.state)}</div><div class="src">${esc(s.local)} · ${esc(s.send_at)}</div>
+   <div class="note" style="margin:6px 0">Subject: ${esc(s.subject)}</div><div class="mail">${esc(s.body)}</div>
+   ${s.problems.length?s.problems.map(p=>`<div class="check bad">✕ ${esc(p)}</div>`).join(""):'<div class="check ok">✓ passes the same checks as the first email</div>'}<div class="src mono">outbox key ${esc(s.key)}${s.message?" · "+esc(s.message):""}</div></div>`).join("");
+  const hist=O.audit.filter(a=>a.target==="seq:"+id).map(a=>`<tr><td>${esc(a.actor)}</td><td>${esc(a.role||"")}</td><td>${esc(a.action)}</td><td class="src">${esc(JSON.stringify(a.detail))}</td></tr>`).join("");
+  const canApprove=st==="awaiting approval";
+  return `<p><a href="#sequences">← Sequences</a></p><h1>${esc(q.name)} · ${esc(q.company)}</h1><p class="lede">Owner ${esc(user(q.owner))} · score ${q.score} · ${qp(st)}${q.approved_by?` · approved by ${esc(user(q.approved_by))}`:""}${q.stopped_at?` · stopped ${esc(q.stopped_at)} UTC`:""}</p>
+  <div class="steps">${steps}</div>
+  ${canApprove?`<div class="btns"><button class="primary" onclick="seqAct('${id}','active')">Approve as ${esc(user(q.owner))}</button></div><p class="note">Only the owner or a sales manager can approve. In the API, anyone else gets a 403 and a line in the audit log.</p>`:SQ[id]?`<div class="btns"><button onclick="seqAct('${id}',null)">Reset</button></div>`:""}
+  <h2>History</h2><table><thead><tr><th>Who</th><th>Role</th><th>Action</th><th>Detail</th></tr></thead><tbody>${hist||'<tr><td colspan="4" class="note">No changes yet.</td></tr>'}</tbody></table>`}
+function seqAct(id,s){if(s)SQ[id]=s;else delete SQ[id];try{localStorage.setItem("le-seq",JSON.stringify(SQ))}catch(e){}render()}
+const FX={};try{Object.assign(FX,JSON.parse(localStorage.getItem("le-fix")||"{}"))}catch(e){}
+function reconcile(){
+  const kinds={duplicate:"Duplicate contact",owner_left:"Owner left the team",no_owner:"No owner",account_conflict:"Account owner conflict",stale_score:"Stale lead score",customer_in_sequence:"Customer in a sales sequence",missing_in_crm:"Missing in CRM"};
+  const rows=O.issues.map(i=>{const st=FX[i.id]?"fixed":i._status;return `<tr><td class="mono">${esc(i.id)}</td><td><span class="pill sev-${i.severity}">${esc(i.severity)}</span></td><td><b>${esc(kinds[i.kind]||i.kind)}</b><div class="src">${esc(i.target)}</div></td>
+   <td>${esc(i.detail)}</td><td>${esc(i.fix)}${i.fixed_by?`<div class="src">${i.note?esc(i.note)+" · ":""}closed by ${esc(user(i.fixed_by))}</div>`:""}</td>
+   <td>${st==="fixed"?qp("fixed"):i.safe?`<button onclick="fix('${i.id}')">Apply</button>`:'<span class="src">needs a person in HubSpot</span>'}</td></tr>`}).join("");
+  return `<h1>CRM health</h1><p class="lede">People change HubSpot after every batch: contacts typed in by hand, reps who leave, scores edited, deals won. The reconciliation job compares HubSpot with what the engine knows and lists every gap with its fix. Only safe fixes are one click (filling an empty owner, refreshing a score). Merges and owner changes go to a person, because the engine never overwrites an owner.</p>
+  <table><thead><tr><th>Issue</th><th>Severity</th><th>What</th><th>Detail</th><th>Fix</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+  <p class="note">The customer found in a running sequence was stopped by the sales manager before the next step went out.</p>`}
+function fix(id){FX[id]=1;try{localStorage.setItem("le-fix",JSON.stringify(FX))}catch(e){}render()}
+function ops(){
+  const jobs=O.jobs.map(j=>`<tr><td class="mono">${j.id}</td><td>${esc(j.kind)}</td><td>${qp(j.status)}</td><td class="n">${j.attempts}</td><td class="src mono">${esc(JSON.stringify(j.payload))}</td><td class="src">${esc(j.last_error||"")}</td></tr>`).join("");
+  const audit=O.audit.map(a=>`<tr><td>${esc(a.actor)}</td><td class="src">${esc(a.role||"")}</td><td>${esc(a.action)}</td><td class="src">${esc(a.target||"")}</td><td class="src mono">${esc(JSON.stringify(a.detail))}</td></tr>`).join("");
+  const roles=O.roles.roles;const matrix=Object.entries(O.roles.actions).map(([p,v])=>`<tr><td class="mono">${esc(p)}</td>${v.map(x=>`<td>${x?"✓":""}</td>`).join("")}</tr>`).join("");
+  const integ=O.integrations.map(i=>`<tr><td><b>${esc(i.name)}</b></td><td>${esc(i.mode)}</td><td class="n">${i.calls}</td><td class="src">${esc(i.needs.join(", "))}</td></tr>`).join("");
+  const sets=Object.entries(O.settings).map(([k,v])=>`<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+  const logs=O.logs.map(l=>{const {level,logger,msg,...rest}=l;return `<div class="mono"><span class="${level==="warning"||level==="error"?"bad":""}">${esc(level)}</span> ${esc(logger)} ${esc(msg)} <span class="src">${esc(JSON.stringify(rest))}</span></div>`}).join("");
+  return `<h1>Operations</h1><p class="lede">Everything the engine does runs as a background job with an idempotency key: the batch (keyed by the file's hash), each send (keyed by email and step), the reconciliation. Failures retry with backoff, and a job that can't succeed lands in the error queue for RevOps. Every action by a person, a service or the system is in a hash-chained audit log.</p>
+  <div class="kpis"><div class="kpi"><b>${O.job_counts.done||0}</b><span>jobs done</span></div><div class="kpi"><b>${O.jobs.filter(j=>j.attempts>1&&j.status==="done").length}</b><span>recovered after a retry</span></div>
+  <div class="kpi"><b>${O.job_counts.dead||0}</b><span>in the error queue</span></div><div class="kpi"><b>${O.job_counts.dropped||0}</b><span>dropped by RevOps</span></div>
+  <div class="kpi"><b>${O.audit.filter(a=>a.action==="denied").length}</b><span>actions refused by role</span></div><div class="kpi"><b class="${O.audit_ok.ok?"ok":"bad"}">${O.audit_ok.ok?"intact":"broken"}</b><span>audit chain</span></div></div>
+  <div class="ops2"><div><h2>Jobs</h2><table><thead><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>Payload</th><th>Last error</th></tr></thead><tbody>${jobs}</tbody></table>
+  <h2>Audit log</h2><table><thead><tr><th>Who</th><th>Role</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody>${audit}</tbody></table></div>
+  <div><h2>Roles</h2><table><thead><tr><th>Permission</th>${roles.map(r=>`<th>${esc(r)}</th>`).join("")}</tr></thead><tbody>${matrix}</tbody></table>
+  <h2>Integrations</h2><table><thead><tr><th>Adapter</th><th>Mode</th><th>Calls</th><th>Live needs</th></tr></thead><tbody>${integ}</tbody></table>
+  <div class="panel" style="margin-top:16px"><h3>Settings</h3><dl class="kv">${sets}</dl></div>
+  <div class="panel"><h3>Structured logs</h3><div style="max-height:320px;overflow:auto">${logs}</div></div></div></div>`}
 function render(){const h=decodeURIComponent(location.hash.slice(1))||"inbox";const [v,arg]=h.split("/");
-  const views={inbox,approvals,routing,runs,lead:()=>lead(arg)};document.getElementById("app").innerHTML=(views[v]||inbox)();
-  document.querySelectorAll("#nav a").forEach(a=>a.classList.toggle("on",a.getAttribute("href")==="#"+(v==="lead"?"inbox":v)));window.scrollTo(0,0)}
+  const views={inbox,approvals,routing,runs,sequences,reconcile,ops,lead:()=>lead(arg),seq:()=>seq(arg)};document.getElementById("app").innerHTML=(views[v]||inbox)();
+  document.querySelectorAll("#nav a").forEach(a=>a.classList.toggle("on",a.getAttribute("href")==="#"+(v==="lead"?"inbox":v==="seq"?"sequences":v)));window.scrollTo(0,0)}
 window.addEventListener("hashchange",render);render();
 </script></body></html>
 """

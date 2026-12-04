@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import io
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -31,7 +32,9 @@ class Lead:
         return N.domain(self.key)
 
 
-def load_rows(path: Path) -> list:
+def load_rows(path: Path | None, text: str | None = None) -> list:
+    if text is not None:
+        return list(csv.DictReader(io.StringIO(text)))
     with open(path, newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))
 

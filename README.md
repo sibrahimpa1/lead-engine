@@ -1,4 +1,8 @@
-# Lead engine: dedupe, enrich, score, route and write leads to the CRM
+# Relay: sales and CRM automation for HubSpot
+
+Lead capture, enrichment, scoring and routing, follow-up sequences drafted for approval, and a
+reconciliation report against the CRM, all running as a service with background jobs, roles and
+an audit log.
 
 New leads arrive from web forms, webinars, chat and CSV imports, typed in different ways and
 often twice. This engine merges them into one record per person and enriches each record from
@@ -14,6 +18,19 @@ This is an open-source MVP on synthetic data. Every company and person is made u
 reserved `.example` domain. It contains no client code.
 
 ![Inbox](docs/screenshots/inbox.png)
+
+## What it does
+
+| Part | What happens |
+|---|---|
+| Capture and clean | Form, webinar, chat and CSV rows become one record per person, with the reason for every merge |
+| Enrich and score | Company data with its source, and a 0 to 100 score against your ideal customer profile, with a reason for every point |
+| Route | Account owner, same company, hot lead to the senior rep, then territory and rep capacity |
+| Write to HubSpot | Idempotent upserts by email; an owner or lifecycle stage is never overwritten |
+| Sequences | The approved first email, a follow-up on business day 3 and a last note on day 7, sent at 09:30 in the lead's timezone, under a daily cap per rep |
+| Stop rules | A reply, a booked meeting, an unsubscribe or a bounce stops the sequence at once (signed webhooks) |
+| CRM health | Duplicates, owners who left, contacts without an owner, account conflicts, stale scores and customers in a sales sequence, each with its fix |
+| Operations | Jobs with retries and an error queue, roles, a hash-chained audit log, structured logs |
 
 ## Run it
 
@@ -102,6 +119,66 @@ rows → normalise → dedupe and merge → enrich (with source) → score (with
 
 ![Second run writes nothing](docs/screenshots/runs.png)
 
+## The service
+
+`leadengine/service.py` runs everything as background jobs on the shared platform in
+`leadengine/platform` (SQLite store, ready for Postgres; jobs; roles; audit; adapters; logs).
+
+- **Batches** are keyed by the file's hash, so the same CSV uploaded twice runs once. The CRM write
+  inside a batch is an upsert by email, so a retry after a HubSpot 429 changes nothing that was
+  already written.
+- **Sequences** (`sequences.py`). Each step passes the same checks as the first email. Code sets
+  the send time: 09:30 in the lead's timezone, weekends and holidays skipped, and never more than
+  the rep's daily cap (the overflow moves to the next business day). Only the owner or a sales
+  manager approves a sequence. Every send has an outbox key (email + step), so a retried send never
+  mails twice.
+- **Events.** Gmail and Calendly post reply, meeting, unsubscribe and bounce events to
+  `/api/events` with an HMAC-SHA256 signature. A valid event stops the sequence and cancels every
+  waiting step; a wrong signature is refused and audited. A hard bounce during a send stops the
+  sequence and parks the send in the error queue.
+- **CRM health** (`reconcile.py`). After people change HubSpot, the reconciliation job lists every
+  gap with its fix. Only safe fixes are one click (filling an empty owner, refreshing a score);
+  merges and owner changes go to a person.
+- **Roles.** SDR, Sales manager, RevOps admin, Viewer, and a service account for forms. Refused
+  actions are written to the audit log.
+
+| Role | Can |
+|---|---|
+| SDR | approve and stop their own sequences |
+| Sales manager | approve any sequence, close CRM issues |
+| RevOps admin | run batches and reconciliation, apply CRM fixes, retry or drop failed jobs, change settings |
+| Viewer | read everything |
+
+The demo week (`demo_run`, on a fake clock so the page is the same on every build): a batch that
+recovers from a HubSpot rate limit, the same file uploaded again and absorbed, approvals refused for
+a viewer and for the wrong rep, sends spread over the daily cap, a Gmail rate limit that recovers, a
+bounce, a reply and a booked meeting that stop sequences, a forged event refused, and a
+reconciliation that finds a duplicate, a rep who left, an account conflict, an empty owner, a hand
+edited score and a customer still in a sequence.
+
+![Sequences](docs/screenshots/sequences.png)
+
+```bash
+pip install "fastapi<0.130" "uvicorn<0.40"
+LEADS_SERVICE=1 uvicorn leadengine.api:app          # or: docker compose up
+curl -X POST localhost:8000/api/batches -H 'X-User: raf' -H 'Content-Type: application/json' \
+     -d "{\"csv\": $(python -c 'import json;print(json.dumps(open("data/leads.csv").read()))')}"
+curl localhost:8000/api/sequences -H 'X-User: ivy'
+```
+
+| Endpoint | |
+|---|---|
+| `POST /api/batches` | a CSV of leads (once per file) |
+| `GET /api/sequences`, `POST /api/sequences/{lead}/approve`, `/stop` | the sequence queue |
+| `POST /api/dispatch` | queue every step whose send time has come |
+| `POST /api/events` | signed mailbox and calendar events |
+| `POST /api/reconcile`, `GET /api/issues`, `POST /api/issues/{id}/fix` | CRM health |
+| `GET /api/errors`, `POST /api/errors/{job}/retry`, `/drop` | the error queue |
+| `GET /api/audit`, `GET /api/logs`, `GET /api/health` | operations |
+
+People authenticate with an `X-User` header in this MVP; swap it for your SSO. Live mode for each
+adapter needs the variables in `.env.example`.
+
 ## Design choices
 
 - **Code decides, the model writes.** Matching, scoring, routing and CRM writes must be right
@@ -126,9 +203,15 @@ leadengine/qualify.py     enrichment, scoring, routing
 leadengine/crm.py         FakeCRM and HubSpotCRM, idempotent upserts
 leadengine/drafts.py      model drafts, checks, approvals and the outbox
 leadengine/pipeline.py    one batch end to end, and the run-twice demo
+leadengine/sequences.py   follow-up steps, business-day scheduling, daily caps, stop rules
+leadengine/reconcile.py   CRM drift report with fixes
+leadengine/service.py     jobs, roles, audit, webhook, the demo week
+leadengine/api.py         FastAPI app
+leadengine/platform/      store, jobs, roles, audit, adapters, logs
 leadengine/site.py        builds the static demo in site/
 icp.json                  ideal customer profile and routing rules
-data/                     synthetic leads, company data and CRM seed (make_synthetic.py)
+data/                     synthetic leads, company data and CRM seed (make_synthetic.py);
+                          crm_drift.json holds the hand edits the reconciliation finds
 recordings/drafts.json    recorded model drafts for the offline demo
 ```
 

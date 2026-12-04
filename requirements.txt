@@ -1,0 +1,6 @@
+# The engine needs only the standard library.
+pytest>=7
+# The API (its test skips without these):
+fastapi<0.130
+httpx<0.29
+uvicorn<0.40

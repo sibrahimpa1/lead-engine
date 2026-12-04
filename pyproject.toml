@@ -1,7 +1,7 @@
 [project]
 name = "leadengine"
-version = "0.1.0"
-description = "Inbound lead engine: dedupe, enrich, score, route, upsert to the CRM and draft a first email that waits for approval"
+version = "0.2.0"
+description = "Relay: sales and CRM automation for HubSpot: capture, score, route, sequences drafted for approval, CRM reconciliation"
 requires-python = ">=3.9"
 license = {text = "MIT"}
 dependencies = []
@@ -9,9 +9,10 @@ dependencies = []
 [project.optional-dependencies]
 dev = ["pytest>=7"]
 live = ["anthropic>=1,<2"]
+api = ["fastapi<0.130", "uvicorn<0.40"]
 
 [tool.setuptools]
-packages = ["leadengine"]
+packages = ["leadengine", "leadengine.platform"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
