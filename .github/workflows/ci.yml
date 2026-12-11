@@ -29,5 +29,9 @@ jobs:
         run: python -m pytest -q
       - name: Offline demo (synthetic leads, fake HubSpot, recorded drafts)
         run: python -m leadengine demo --out out --site out/site/index.html
+      - name: Worker tick
+        run: LEADS_DB=out/worker.db python -m leadengine worker --once
+      - name: ICP tuning report
+        run: python -m leadengine tuning
       - name: Synthetic data rebuilds exactly
         run: python data/make_synthetic.py && git diff --exit-code data/

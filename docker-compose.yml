@@ -3,4 +3,10 @@ services:
     build: .
     ports: ["8000:8000"]
     volumes: ["./var:/app/var"]
-    env_file: [.env.example]
+    env_file: [{path: .env.example, required: true}, {path: .env, required: false}]
+  worker:
+    build: .
+    command: ["python", "-m", "leadengine", "worker"]
+    volumes: ["./var:/app/var"]
+    env_file: [{path: .env.example, required: true}, {path: .env, required: false}]
+    depends_on: [relay]

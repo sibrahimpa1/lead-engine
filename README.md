@@ -1,8 +1,9 @@
-# Relay: sales and CRM automation for HubSpot
+# Relay: lead response desk and CRM automation for HubSpot
 
-Lead capture, enrichment, scoring and routing, follow-up sequences drafted for approval, and a
-reconciliation report against the CRM, all running as a service with background jobs, roles and
-an audit log.
+Lead capture, enrichment, scoring and routing, a response desk that holds every rep to a
+speed-to-lead target, follow-up sequences drafted for approval, ICP tuning from real outcomes, and
+a reconciliation report against the CRM, all running as a service with background jobs, API keys,
+signed webhooks in and out, roles and an audit log.
 
 New leads arrive from web forms, webinars, chat and CSV imports, typed in different ways and
 often twice. This engine merges them into one record per person and enriches each record from
@@ -12,32 +13,48 @@ upserted into a HubSpot-style CRM. Running the same batch twice changes nothing,
 existing owner is never overwritten. A model drafts the first email, code checks the draft, and
 nothing is sent until a person approves that exact text.
 
+Leads from the website and chat arrive one at a time through the API. Each gets a response target
+from its score (15 minutes when hot, 4 business hours otherwise), and the response desk shows the
+open ones by time left. A lead past its target is escalated once to the sales manager in Slack,
+with a rep in the same territory who has room. Once a quarter's outcomes are in, RevOps sees which
+scoring weights the meetings disagree with, checks a what-if on today's leads, and applies a new
+ICP version.
+
 **Live demo: https://sibrahimpa1.github.io/lead-engine/**
 
 This is an open-source MVP on synthetic data. Every company and person is made up and uses the
 reserved `.example` domain. It contains no client code.
 
-![Inbox](docs/screenshots/inbox.png)
+![Response desk](docs/screenshots/desk.png)
 
 ## What it does
 
 | Part | What happens |
 |---|---|
+| Response desk | Open leads by time left on their target; edit a blocked draft with the checks running as you type; approve; escalation with a suggested rep |
+| Single-lead intake | `POST /api/leads` with an API key and an Idempotency-Key, deduplicated against every stored lead, through the same scoring and routing |
+| Speed to lead | Targets in business hours, one escalation per lead to Slack and a webhook, reassignment by the sales manager, response times per rep |
+| ICP tuning | Meeting rates per scoring value against its points, proposals only with enough leads and a clear difference, a what-if on today's queue, versioned apply by RevOps |
 | Capture and clean | Form, webinar, chat and CSV rows become one record per person, with the reason for every merge |
 | Enrich and score | Company data with its source, and a 0 to 100 score against your ideal customer profile, with a reason for every point |
 | Route | Account owner, same company, hot lead to the senior rep, then territory and rep capacity |
 | Write to HubSpot | Idempotent upserts by email; an owner or lifecycle stage is never overwritten |
 | Sequences | The approved first email, a follow-up on business day 3 and a last note on day 7, sent at 09:30 in the lead's timezone, under a daily cap per rep |
-| Stop rules | A reply, a booked meeting, an unsubscribe or a bounce stops the sequence at once (signed webhooks) |
+| Stop rules | A reply, a booked meeting, an unsubscribe or a bounce stops the sequence at once (signed with a timestamp, handled once per event) |
+| Webhooks out | `lead.created`, `lead.hot`, `sequence.stopped`, `sla.breached`, `icp.changed`, signed with HMAC-SHA256 and retried with backoff |
 | CRM health | Duplicates, owners who left, contacts without an owner, account conflicts, stale scores and customers in a sales sequence, each with its fix |
-| Operations | Jobs with retries and an error queue, roles, a hash-chained audit log, structured logs |
+| Operations | Jobs with retries and an error queue, a worker process, API keys and rate limits, ordered migrations, CSV exports, roles, a hash-chained audit log, structured logs |
 
 ## Run it
 
 ```bash
 python -m leadengine demo      # runs the synthetic batch twice, prints every lead, rebuilds site/index.html
+python -m leadengine tuning    # what last quarter's outcomes say about the ICP weights
 python -m pytest -q            # needs pytest; the engine itself is standard library only
 ```
+
+The live demo opens on the response desk with a short tour. Use "Acting as" in the sidebar to be
+an SDR, the sales manager (reassigns), RevOps (applies an ICP) or a viewer.
 
 The demo needs no API key and no CRM account. It writes to a fake CRM in `out/`, and the email
 drafts come from `recordings/drafts.json`.
@@ -124,6 +141,25 @@ rows → normalise → dedupe and merge → enrich (with source) → score (with
 `leadengine/service.py` runs everything as background jobs on the shared platform in
 `leadengine/platform` (SQLite store, ready for Postgres; jobs; roles; audit; adapters; logs).
 
+- **Single leads** (`POST /api/leads`). The website and chat widget call with an API key for the
+  service account and an Idempotency-Key per submission, so a form retry is a no-op. The lead is
+  matched against every lead already stored (canonical email), merged when it's the same person,
+  and otherwise scored, routed by current open load and given a sequence to approve.
+- **Speed to lead** (`speed.py`). The target comes from the score at arrival: 15 minutes for hot
+  leads, 4 hours for other qualified leads (both settings). The clock runs 08:00 to 18:00 UTC on
+  business days, so a Saturday-night form is due Monday morning. The worker checks every five
+  minutes; a lead past its target is escalated once: a Slack alert, an `sla.breached` webhook and a
+  suggested rep in the same territory with room. Only the sales manager reassigns; the owner in
+  HubSpot and the draft's signature follow.
+- **ICP tuning** (`tuning.py`). For every scoring value, the share of past leads that booked a
+  meeting against the points it gets. A change is proposed only with at least 30 leads, a
+  two-proportion z-test of 3 or more, and a real shift on that factor's own points scale; each
+  proposal carries its evidence. The what-if rescores today's open leads and lists who becomes hot,
+  who drops to nurture and whose target changes. Applying is RevOps only, checked against the
+  version that was reviewed (409 if someone applied first), and rescoring runs as a job. Response
+  targets already set stay. The demo history is synthetic and seeded with three planted wrong
+  weights; the evals measure, over 40 seeded histories, how often they are found and how often
+  something else is proposed.
 - **Batches** are keyed by the file's hash, so the same CSV uploaded twice runs once. The CRM write
   inside a batch is an upsert by email, so a retry after a HubSpot 429 changes nothing that was
   already written.
@@ -133,8 +169,18 @@ rows → normalise → dedupe and merge → enrich (with source) → score (with
   manager approves a sequence. Every send has an outbox key (email + step), so a retried send never
   mails twice.
 - **Events.** Gmail and Calendly post reply, meeting, unsubscribe and bounce events to
-  `/api/events` with an HMAC-SHA256 signature. A valid event stops the sequence and cancels every
-  waiting step; a wrong signature is refused and audited. A hard bounce during a send stops the
+  `/api/events`, signed with HMAC-SHA256 over `<X-Timestamp>.<body>`. An event older than five
+  minutes is refused, so a captured request can't be replayed, and a provider retry with the same
+  event id is recorded once. A valid event stops the sequence and cancels every waiting step; a
+  refused one is audited with the reason.
+- **Webhooks out.** RevOps subscribes an https URL to any of `lead.created`, `lead.hot`,
+  `sequence.stopped`, `sla.breached`, `icp.changed`. Each delivery is a job keyed by subscription
+  and event id, signed in `X-Relay-Signature` over `<X-Relay-Timestamp>.<body>`, and retried with
+  backoff when the receiver fails.
+- **API keys and limits.** Keys are stored as hashes, shown once and revocable; each acts as one
+  user. Every caller is rate-limited (429 with Retry-After). Set `LEADS_AUTH=keys` to turn off the
+  demo `X-User` header. Settings have ranges (422 outside them). The schema is a list of ordered
+  migrations, each applied once in its own transaction. A hard bounce during a send stops the
   sequence and parks the send in the error queue.
 - **CRM health** (`reconcile.py`). After people change HubSpot, the reconciliation job lists every
   gap with its fix. Only safe fixes are one click (filling an empty owner, refreshing a score);
@@ -144,17 +190,27 @@ rows → normalise → dedupe and merge → enrich (with source) → score (with
 
 | Role | Can |
 |---|---|
-| SDR | approve and stop their own sequences |
-| Sales manager | approve any sequence, close CRM issues |
-| RevOps admin | run batches and reconciliation, apply CRM fixes, retry or drop failed jobs, change settings |
+| SDR | edit, approve and stop their own sequences |
+| Sales manager | edit and approve any sequence, reassign leads, close CRM issues, export |
+| RevOps admin | run batches and reconciliation, apply CRM fixes and ICP versions, manage API keys and webhooks, retry or drop failed jobs, change settings, export |
 | Viewer | read everything |
 
 The demo week (`demo_run`, on a fake clock so the page is the same on every build): a batch that
 recovers from a HubSpot rate limit, the same file uploaded again and absorbed, approvals refused for
 a viewer and for the wrong rep, sends spread over the daily cap, a Gmail rate limit that recovers, a
-bounce, a reply and a booked meeting that stop sequences, a forged event refused, and a
-reconciliation that finds a duplicate, a rep who left, an account conflict, an empty owner, a hand
-edited score and a customer still in a sequence.
+bounce, a reply and a booked meeting that stop sequences, a forged event and a replayed one refused,
+a provider retry handled once, and a reconciliation that finds a duplicate, a rep who left, an
+account conflict, an empty owner, a hand edited score and a customer still in a sequence. Then
+Friday: leads from the website and chat one at a time (one person writes twice and stays one lead),
+a rep who fixes a blocked draft, hot leads that pass their target and are escalated, one
+reassigned by the sales manager, a webhook receiver that fails once, and RevOps applying two of
+three ICP proposals after a refused attempt by an SDR.
+
+![Speed to lead](docs/screenshots/speed.png)
+
+![ICP tuning](docs/screenshots/tuning.png)
+
+![Webhooks and API](docs/screenshots/api.png)
 
 ![Sequences](docs/screenshots/sequences.png)
 
@@ -166,7 +222,8 @@ edited score and a customer still in a sequence.
 
 ```bash
 pip install "fastapi<0.130" "uvicorn<0.40"
-LEADS_SERVICE=1 uvicorn leadengine.api:app          # or: docker compose up
+LEADS_SERVICE=1 uvicorn leadengine.api:app          # or: docker compose up (API and worker)
+python -m leadengine worker                         # background jobs; --once for one tick
 curl -X POST localhost:8000/api/batches -H 'X-User: raf' -H 'Content-Type: application/json' \
      -d "{\"csv\": $(python -c 'import json;print(json.dumps(open("data/leads.csv").read()))')}"
 curl localhost:8000/api/sequences -H 'X-User: ivy'
@@ -174,6 +231,15 @@ curl localhost:8000/api/sequences -H 'X-User: ivy'
 
 | Endpoint | |
 |---|---|
+| `POST /api/leads` | one web-form or chat lead (Idempotency-Key) |
+| `GET /api/leads`, `GET /api/leads/{id}` | search (`q`), filter (`status`, `owner`, `hot`), page (`limit`, `offset`) |
+| `POST /api/leads/{id}/reassign` | the sales manager moves a lead (If-Match: version) |
+| `GET /api/speed` | response times against target, per rep |
+| `PUT /api/sequences/{lead}/steps/{n}` | edit a draft step; the checks run again |
+| `GET /api/icp/analysis`, `POST /api/icp/what-if`, `POST /api/icp/apply` | ICP tuning (apply with If-Match: ICP version) |
+| `POST /api/webhooks`, `GET /api/webhooks`, `DELETE /api/webhooks/{id}` | outgoing subscriptions |
+| `POST /api/keys`, `DELETE /api/keys/{id}` | API keys |
+| `GET /api/export/{leads,sequences,audit}.csv` | exports (sales manager, RevOps) |
 | `POST /api/batches` | a CSV of leads (once per file) |
 | `GET /api/sequences`, `POST /api/sequences/{lead}/approve`, `/stop` | the sequence queue |
 | `POST /api/dispatch` | queue every step whose send time has come |
@@ -182,8 +248,8 @@ curl localhost:8000/api/sequences -H 'X-User: ivy'
 | `GET /api/errors`, `POST /api/errors/{job}/retry`, `/drop` | the error queue |
 | `GET /api/audit`, `GET /api/logs`, `GET /api/health` | operations |
 
-People authenticate with an `X-User` header in this MVP; swap it for your SSO. Live mode for each
-adapter needs the variables in `.env.example`.
+Callers send `X-API-Key`; in demo mode `X-User` works too. Live mode for each adapter needs the
+variables in `.env.example`.
 
 ## Design choices
 
@@ -198,7 +264,9 @@ adapter needs the variables in `.env.example`.
 - **Never guess data.** Missing enrichment stays missing and costs points. It is never filled
   in by a model.
 - **Config, not code, for the sales team.** Weights, thresholds, territories and capacities
-  live in `icp.json`.
+  live in `icp.json`, and later versions come from outcomes, with evidence, through RevOps.
+- **The clock is the product.** A lead answered in five minutes is worth more than a perfect email
+  tomorrow, so the landing page is the queue by time left, not a report.
 
 ## Layout
 
@@ -211,9 +279,11 @@ leadengine/drafts.py      model drafts, checks, approvals and the outbox
 leadengine/pipeline.py    one batch end to end, and the run-twice demo
 leadengine/sequences.py   follow-up steps, business-day scheduling, daily caps, stop rules
 leadengine/reconcile.py   CRM drift report with fixes
-leadengine/service.py     jobs, roles, audit, webhook, the demo week
+leadengine/speed.py       business-hour response targets, escalation suggestions
+leadengine/tuning.py      ICP outcome analysis, proposals, what-if (seeded history)
+leadengine/service.py     intake, jobs, roles, audit, webhooks in and out, keys, exports, the demo week
 leadengine/api.py         FastAPI app
-leadengine/platform/      store, jobs, roles, audit, adapters, logs
+leadengine/platform/      store (migrations), jobs, roles, audit, access (keys, limits, signatures), adapters, logs
 leadengine/site.py        builds the static demo in site/
 icp.json                  ideal customer profile and routing rules
 data/                     synthetic leads, company data and CRM seed (make_synthetic.py);
