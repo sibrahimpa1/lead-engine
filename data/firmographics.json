@@ -138,6 +138,42 @@
    "hubspot"
   ]
  },
+ "stoneline.example": {
+  "name": "Stoneline Health",
+  "industry": "healthcare",
+  "employees": 1800,
+  "country": "US",
+  "tech": [
+   "salesforce"
+  ]
+ },
+ "harbourlane.example": {
+  "name": "Harbourlane",
+  "industry": "saas",
+  "employees": 70,
+  "country": "NL",
+  "tech": [
+   "hubspot"
+  ]
+ },
+ "birchmetrics.example": {
+  "name": "Birchmetrics",
+  "industry": "saas",
+  "employees": 230,
+  "country": "GB",
+  "tech": [
+   "hubspot"
+  ]
+ },
+ "calderbank.example": {
+  "name": "Calderbank",
+  "industry": "fintech",
+  "employees": 320,
+  "country": "US",
+  "tech": [
+   "salesforce"
+  ]
+ },
  "leadforge.example": {
   "name": "LeadForge",
   "industry": "saas",

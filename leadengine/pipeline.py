@@ -12,11 +12,11 @@ from .qualify import Firmographics, Router, load_icp, score
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def run(rows: list, crm, drafter=None, icp: dict | None = None, firmo: Firmographics | None = None) -> dict:
+def run(rows: list, crm, drafter=None, icp: dict | None = None, firmo: Firmographics | None = None, router: Router | None = None) -> dict:
     icp = icp or load_icp()
     firmo = firmo or Firmographics()
     drafter = drafter or ReplayDrafter()
-    router = Router(icp)
+    router = router or Router(icp)
     people = group(rows)
     results = []
     for lead in people:

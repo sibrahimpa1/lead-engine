@@ -46,9 +46,10 @@ def follow_ups(lead: dict, first: dict, rep_name: str) -> list:
     ]
 
 
-def plan(results: list, start: date, cap: int = DAILY_CAP) -> list:
-    """Every approved-ready lead gets a sequence; code assigns each step a send time."""
-    per_day: dict = {}
+def plan(results: list, start: date, cap: int = DAILY_CAP, booked: dict | None = None) -> list:
+    """Every approved-ready lead gets a sequence; code assigns each step a send time.
+    `booked` counts sends already planned per (owner, day), so single leads respect the cap too."""
+    per_day: dict = dict(booked or {})
     seqs = []
     for r in sorted(results, key=lambda r: -r["score"]["score"]):
         if r["status"] != "pending_approval" or not r["draft"]:
@@ -69,6 +70,16 @@ def plan(results: list, start: date, cap: int = DAILY_CAP) -> list:
         seqs.append({"lead": r["id"], "email": lead["email"], "name": f"{lead['first_name']} {lead['last_name']}", "company": lead["company"],
                      "owner": owner, "score": r["score"]["score"], "state": "awaiting approval", "steps": out})
     return seqs
+
+
+def booked(seqs: list) -> dict:
+    out: dict = {}
+    for q in seqs:
+        for st in q["steps"]:
+            if st["state"] in ("scheduled", "sent"):
+                k = (q["owner"], date.fromisoformat(st["local"][:10]))
+                out[k] = out.get(k, 0) + 1
+    return out
 
 
 def stop(seq: dict, event: str, at: str) -> dict:

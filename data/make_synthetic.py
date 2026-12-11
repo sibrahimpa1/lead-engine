@@ -23,6 +23,10 @@ COMPANIES = [
     ("sablemint.example", "Sablemint", "fintech", 410, "US", ["salesforce", "segment"]),
     ("verdantly.example", "Verdantly", "retail", 150, "ES", ["shopware"]),
     ("arcpipe.example", "ArcPipe Analytics", "saas", 55, "SE", ["hubspot"]),
+    ("stoneline.example", "Stoneline Health", "healthcare", 1800, "US", ["salesforce"]),
+    ("harbourlane.example", "Harbourlane", "saas", 70, "NL", ["hubspot"]),
+    ("birchmetrics.example", "Birchmetrics", "saas", 230, "GB", ["hubspot"]),
+    ("calderbank.example", "Calderbank", "fintech", 320, "US", ["salesforce"]),
     ("leadforge.example", "LeadForge", "saas", 300, "US", ["hubspot"]),           # a competitor
     ("ironbark.example", "Ironbark Insurance", "insurance", 3100, "AU", ["salesforce"]),
     ("glasswing.example", "Glasswing Payments", "fintech", 820, "GB", ["hubspot", "stripe"]),
