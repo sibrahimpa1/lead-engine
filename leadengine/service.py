@@ -332,7 +332,7 @@ class Service:
                               "suggest": (sug or {}).get("rep")}, role="system")
             self.jobs.enqueue("slack.alert", {"key": f"sla:{rec['id']}", "channel": self.s.setting("alert_channel"),
                                               "text": f"{name} ({rec['lead']['company']}, score {rec['score']['score']}) has waited {late} min past the "
-                                                      f"{sla['minutes']}-minute target with {rec['route']['owner_name']}."
+                                                      f"{sla['minutes']}-minute target with {rec['route']['owner_name'].rstrip('.')}."
                                                       + (f" {sug['name']} has room: reassign?" if sug else "")}, key=f"slack:sla:{rec['id']}")
             self.emit("sla.breached", {"lead": rec["id"], "owner": rec["route"]["owner"], "late_minutes": late,
                                        "suggest": (sug or {}).get("rep")}, key=rec["id"])
@@ -706,6 +706,7 @@ class Service:
     def snapshot(self):
         clean = lambda r: {k: v for k, v in r.items() if k != "_version"}  # noqa: E731
         settings = {k: ("(set)" if "secret" in k else self.s.setting(k)) for k in DEFAULT_SETTINGS}
+        settings["icp_version"] = int(self.s.setting("icp_version") or 1)
         return {"sequences": [clean(r) for r in self.s.list("sequences")], "issues": [clean(r) for r in self.s.list("issues")],
                 "batches": [clean(r) for r in self.s.list("batches")], "jobs": self.jobs.list(limit=300), "job_counts": self.jobs.counts(),
                 "audit": self.audit.entries(limit=300), "audit_ok": self.audit.verify(), "integrations": self.integrations(),
@@ -823,9 +824,9 @@ def demo_run(path=":memory:"):
 WEB_LEADS = [  # Friday 20 November: web forms and chat, as they arrive (UTC)
     ("09:04", "sub_51a", {"first_name": "Hana", "last_name": "Novak", "email": "hana.novak@quillpay.example", "company": "Quillpay",
                           "title": "VP Revenue Operations", "country": "CZ", "page": "demo", "message": "We need routing for 3 regions before January.", "source": "webform"}),
-    ("09:20", "sub_51b", {"first_name": "Marcus", "last_name": "Bell", "email": "marcus.bell@stoneline.example", "company": "Stoneline Health",
+    ("09:20", "sub_51b", {"first_name": "Theo", "last_name": "Carter", "email": "theo.carter@stoneline.example", "company": "Stoneline Health",
                           "title": "Chief Operating Officer", "country": "US", "page": "pricing", "message": "Comparing three vendors.", "source": "webform"}),
-    ("09:20", "sub_51b", {"first_name": "Marcus", "last_name": "Bell", "email": "marcus.bell@stoneline.example", "company": "Stoneline Health",
+    ("09:20", "sub_51b", {"first_name": "Theo", "last_name": "Carter", "email": "theo.carter@stoneline.example", "company": "Stoneline Health",
                           "title": "Chief Operating Officer", "country": "US", "page": "pricing", "message": "Comparing three vendors.", "source": "webform"}),
     ("10:02", "sub_51c", {"first_name": "Elif", "last_name": "Yilmaz", "email": "elif@harbourlane.example", "company": "Harbourlane",
                           "title": "Head of Sales Operations", "country": "NL", "page": "pricing", "message": "Pricing for 40 seats?", "source": "chat"}),
