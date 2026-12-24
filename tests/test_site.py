@@ -13,7 +13,7 @@ def html(tmp_path_factory):
 
 def test_site_is_self_contained(html):
     assert "Demo data" in html and "made up" in html
-    assert not re.search(r'<script[^>]+src=|<link[^>]+href="http|@import|url\(', html)
+    assert not re.search(r'<script[^>]+src=|<link[^>]+href="http|@import|url\((?!#|"?data:)', html)
     for view in ("desk", "leads", "team", "crm", "scoring", "admin"):
         assert f'{view}: "' in html
     for old in ("speed", "tuning", "api", "routing", "batch", "sequences", "ops", "seq"):     # published links keep working

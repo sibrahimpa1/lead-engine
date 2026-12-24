@@ -6,13 +6,15 @@ contact in step with the CRM.
 
 **Live demo: https://sibrahimpa1.github.io/lead-engine/** (synthetic data, runs in the browser, nothing is saved)
 
-![The desk: leads and replies by time left, with the draft open](docs/screenshots/desk.png)
+![Overview: the lead funnel, the next person waiting, and who gets which leads](docs/screenshots/overview.png)
 
 An open-source MVP. Every company and person is made up and uses the reserved `.example` domain. It
 contains no client code.
 
 ## What it does
 
+- **Overview.** How far leads get, which region feeds which rep, answers on time, and the person who has
+  waited longest.
 - **Desk.** A hot lead is due in 15 minutes, others in 4 business hours, a reply in 30 minutes. Edit the
   draft with the checks running as you type, approve, undo. A lead past its target goes to the sales
   manager once, with a rep who has room.
@@ -28,6 +30,8 @@ contains no client code.
   person, and each can be undone.
 - **Scoring.** Points per industry, size, seniority and intent next to the meetings they led to, proposed
   changes with their evidence, and a what-if on open leads.
+
+![The desk: a lead with its draft, score and send check](docs/screenshots/desk.png)
 
 ![A reply, with the words that decided how it was read](docs/screenshots/reply.png)
 
@@ -80,7 +84,7 @@ Open the page and sign in with the key, or send it as `X-API-Key`. The routes ar
 - **The clock follows the lead.** Targets count business hours in the lead's country, not the office's.
 - **Conflicts are shown, not guessed.** "Latest wins" loses work silently. A field can be set to follow one
   side when the team wants that.
-- **The first screen is the queue.** A report is one click away; a lead that is due is not.
+- **The first screen names one person.** The longest wait sits next to the numbers, one click from its draft.
 
 ## Layout
 
@@ -113,4 +117,5 @@ data/                                            synthetic leads, replies, draft
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). The page embeds Plus Jakarta Sans (SIL Open Font License) and Lucide icons (ISC);
+their licences are in [`leadengine/web/`](leadengine/web/).

@@ -39,15 +39,17 @@ def demo_state() -> dict:
 
 def page(data=None, live=None) -> tuple:
     """(html, Content-Security-Policy). `data` is a state to embed; `live` the options of a page served by the API."""
-    css, rules, app = ((WEB / f).read_text(encoding="utf-8") for f in ("app.css", "rules.js", "app.js"))
+    css, rules, app, views, icons = ((WEB / f).read_text(encoding="utf-8") for f in ("app.css", "rules.js", "app.js", "views.js", "icons.svg"))
+    css = css.replace("__FONT__", base64.b64encode((WEB / "plus-jakarta-sans.woff2").read_bytes()).decode(), 1)
+    app = app.replace("/* views.js */", views, 1)
 
     def sha(text):
         return "'sha256-" + base64.b64encode(hashlib.sha256(text.encode()).digest()).decode() + "'"
-    csp = (f"default-src 'none'; script-src {sha(rules)} {sha(app)}; style-src {sha(css)}; img-src data:; "
+    csp = (f"default-src 'none'; script-src {sha(rules)} {sha(app)}; style-src {sha(css)}; img-src data:; font-src data:; "
            f"connect-src {chr(39) + ('self' if live else 'none') + chr(39)}; base-uri 'none'; form-action 'none'")
     body = json.dumps(dict(live, live=True) if live else data, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     html = (WEB / "index.html").read_text(encoding="utf-8")
-    for mark, text in (("__CSP__", csp), ("__STYLE__", css), ("__RULES__", rules), ("__APP__", app), ("__DATA__", body)):   # data last: it is never searched for marks
+    for mark, text in (("__CSP__", csp), ("__STYLE__", css), ("__ICONS__", icons), ("__RULES__", rules), ("__APP__", app), ("__DATA__", body)):   # data last: it is never searched for marks
         html = html.replace(mark, text, 1)
     return html, csp
 

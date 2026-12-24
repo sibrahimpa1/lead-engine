@@ -14,5 +14,8 @@ api = ["fastapi<0.130", "uvicorn<0.40"]
 [tool.setuptools]
 packages = ["leadengine", "leadengine.platform"]
 
+[tool.setuptools.package-data]
+leadengine = ["web/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

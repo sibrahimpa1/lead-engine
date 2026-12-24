@@ -4,15 +4,23 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="__CSP__">
+<meta name="theme-color" content="#0f766e">
 <meta name="description" content="Relay, a response desk for inbound leads: replies, routing and HubSpot sync. Demo with synthetic data.">
 <title>Relay</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2335d0c5'/%3E%3Cpath d='M3 8h7M7 4.5 10.5 8 7 11.5M13 4v8' stroke='%2308302e' stroke-width='1.8' fill='none'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%230f766e'/%3E%3Cg transform='translate(5 5) scale(.92)' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='6' cy='19' r='3'/%3E%3Cpath d='M9 19h8.500a3.500 3.500 0 0 0 0-7h-11a3.500 3.500 0 0 1 0-7H15'/%3E%3Ccircle cx='18' cy='5' r='3'/%3E%3C/g%3E%3C/svg%3E">
 <style>__STYLE__</style>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
-<div id="top"></div>
-<main id="main" tabindex="-1"><noscript>Relay needs JavaScript.</noscript></main>
+__ICONS__
+<svg class="defs" width="0" height="0" aria-hidden="true"><defs>
+<linearGradient id="flow" x1="0" x2="1"><stop stop-color="#0b5a55"/><stop offset=".5" stop-color="#14a394"/><stop offset="1" stop-color="#5eead4"/></linearGradient>
+<linearGradient id="rib" x1="0" x2="1"><stop stop-color="#0f766e"/><stop offset="1" stop-color="#2dd4bf"/></linearGradient>
+<linearGradient id="area" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#14b8a6" stop-opacity=".36"/><stop offset="1" stop-color="#14b8a6" stop-opacity="0"/></linearGradient>
+<linearGradient id="shift" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#2dd4bf"/><stop offset="1" stop-color="#0f766e"/></linearGradient>
+</defs></svg>
+<div id="app"><aside id="side" class="side"></aside><div><div id="top"></div><main id="main" tabindex="-1"><noscript>Relay needs JavaScript.</noscript></main></div></div>
+<div id="tip" aria-hidden="true"></div>
 <div id="toast" role="status" aria-live="polite"></div>
 <script type="application/json" id="data">__DATA__</script>
 <script>__RULES__</script>
