@@ -58,5 +58,5 @@ def test_pipeline_outcomes_on_the_demo_data(tmp_path):
     assert by["L-007"]["status"] == by["L-016"]["status"] == "needs_edit"              # invented number, discount
     assert by["L-024"]["route"]["owner"] == by["L-003"]["route"]["owner"]              # same company, same owner
     assert by["L-020"]["status"] == "queued"
-    recorded = json.loads((ROOT / "recordings" / "drafts.json").read_text())
+    recorded = json.loads((ROOT / "data" / "drafts.json").read_text())
     assert all(by[k]["draft"] == v for k, v in recorded.items() if k.startswith("L-"))  # W- ids are web-form leads

@@ -118,7 +118,7 @@ def ready_to_send(s, clock):
 def test_a_crash_while_sending_never_mails_twice():
     s, clock = fresh()
     lid = ready_to_send(s, clock)
-    s._claim(lid, 1)                                   # the worker wrote its claim, sent, and died
+    s._claim(s.s.get("sequences", lid)["steps"][0]["key"], "luka", FORM["email"])                                   # the worker wrote its claim, sent, and died
     s.jobs.run_due()
     assert s.adapters["gmail"].sent == {}
     dead = s.jobs.list("dead")[0]

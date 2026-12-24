@@ -104,7 +104,7 @@ def main(argv=None) -> int:
     if args.cmd == "demo":
         out = Path(args.out)
         res = demo(out)
-        print("lead engine demo: synthetic leads, fake HubSpot, recorded drafts\n")
+        print("lead engine demo: synthetic leads, fake HubSpot, sample drafts\n")
         table(res["first"])
         print("\nrun 1:", json.dumps(res["first"]["summary"]["crm"]), "| run 2 (same batch):", json.dumps(res["second"]["summary"]["crm"]))
         (out / "report.json").write_text(json.dumps(res, indent=1, ensure_ascii=False))

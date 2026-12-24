@@ -174,6 +174,33 @@
    "salesforce"
   ]
  },
+ "northwharf.example": {
+  "name": "Northwharf Logistics",
+  "industry": "logistics",
+  "employees": 380,
+  "country": "GB",
+  "tech": [
+   "hubspot"
+  ]
+ },
+ "solarte.example": {
+  "name": "Solarte",
+  "industry": "saas",
+  "employees": 130,
+  "country": "ES",
+  "tech": [
+   "stripe"
+  ]
+ },
+ "kettwerk.example": {
+  "name": "Kettwerk GmbH",
+  "industry": "manufacturing",
+  "employees": 900,
+  "country": "DE",
+  "tech": [
+   "hubspot"
+  ]
+ },
  "leadforge.example": {
   "name": "LeadForge",
   "industry": "saas",

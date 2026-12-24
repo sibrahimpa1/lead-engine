@@ -1,16 +1,15 @@
 """Speed to lead, decided in code.
 
 Every qualified lead gets a response target from its tier: hot leads 15 minutes, others 4 hours
-(both settings). The clock runs in business hours only (08:00 to 18:00 UTC, Monday to Friday, no
-holidays), so a form filled on Saturday night is due on Monday morning, not breached by then. The
-response is the owner's approval of the first email. A lead past its target is escalated once, with
-a suggested rep: someone in the lead's territory with capacity left, fewest open leads first."""
+(both settings). The clock runs in business hours where the lead is (08:00 to 18:00, Monday to Friday,
+no holidays), so a form filled on Saturday night is due on Monday morning, and one from New York is
+not late before New York is at work. The response is the owner's approval of the first email. A lead
+past its target is escalated once, with a rep who could take it (team.assign)."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
-from .qualify import territory
-from .sequences import HOLIDAYS
+from .sequences import HOLIDAYS, zone
 
 OPEN, CLOSE = 8, 18
 
@@ -29,8 +28,17 @@ def _next_open(t: datetime) -> datetime:
     return t
 
 
-def due(received: datetime, minutes: int) -> datetime:
-    t, left = _next_open(received), minutes
+def _local(t: datetime, country: str) -> datetime:
+    return t.replace(tzinfo=timezone.utc).astimezone(zone(country)).replace(tzinfo=None)
+
+
+def _utc(t: datetime, country: str) -> datetime:
+    return t.replace(tzinfo=zone(country)).astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def due(received: datetime, minutes: int, country: str = "") -> datetime:
+    """`received` and the result are UTC; the clock runs in the country's business hours (UTC when unknown)."""
+    t, left = _next_open(_local(received, country)), minutes
     while left > 0:
         end = t.replace(hour=CLOSE, minute=0)
         step = min(left, int((end - t).total_seconds() // 60))
@@ -38,11 +46,12 @@ def due(received: datetime, minutes: int) -> datetime:
         left -= step
         if left:
             t = _next_open(t)
-    return t
+    return _utc(t, country)
 
 
-def business_minutes(a: datetime, b: datetime) -> int:
+def business_minutes(a: datetime, b: datetime, country: str = "") -> int:
     """Business minutes from a to b (0 if b is earlier)."""
+    a, b = _local(a, country), _local(b, country)
     n, t = 0, _next_open(a)
     while t < b:
         end = min(b, t.replace(hour=CLOSE, minute=0))
@@ -56,13 +65,3 @@ def target(score: dict, hot_minutes: int, minutes: int):
         return None
     return hot_minutes if score.get("hot") else minutes
 
-
-def suggest(lead: dict, owner: str, reps: dict, routing: dict, open_load: dict) -> dict | None:
-    terr = territory(lead["country"], {"routing": routing})
-    cands = [r for r, v in reps.items() if r != owner and v["territory"] in (terr, "ALL") and open_load.get(r, 0) < v["capacity"]]
-    if not cands:
-        return None
-    best = sorted(cands, key=lambda r: (open_load.get(r, 0), reps[r]["territory"] == "ALL", r))[0]
-    return {"rep": best, "name": reps[best]["name"],
-            "why": f"{reps[best]['territory'] if reps[best]['territory'] != 'ALL' else 'covers every'} territory, "
-                   f"{open_load.get(best, 0)} open of {reps[best]['capacity']}"}

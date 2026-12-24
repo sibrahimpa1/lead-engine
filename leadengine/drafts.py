@@ -20,7 +20,7 @@ from pathlib import Path
 from . import normalize as N
 
 ROOT = Path(__file__).resolve().parent.parent
-REPLAY = ROOT / "recordings" / "drafts.json"
+SAMPLES = ROOT / "data" / "drafts.json"   # written by hand for the demo, some of them wrong on purpose
 BANNED = ["guarantee", "discount", "free forever", "risk-free", "no-brainer", "% off", "limited time"]
 MAX_WORDS = 120
 
@@ -30,15 +30,17 @@ No discounts, guarantees or pricing numbers."""
 
 
 class ReplayDrafter:
-    name = "replay"
+    """The offline drafter: a sample draft for the demo leads, a plain template for everyone else."""
+    name = "sample"
 
-    def __init__(self, path: Path = REPLAY):
+    def __init__(self, path: Path = SAMPLES):
         self.records = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
     def draft(self, lead: dict, context: dict) -> dict:
         rec = self.records.get(lead["id"])
-        if rec:
-            return dict(rec)
+        about = " ".join(re.findall(r"\w+", N.fold(f"{rec['subject']} {rec['body']}"))) if rec else ""
+        if rec and all(w in about.split() for w in (N.fold(lead["first_name"]), (N.company(lead["company"]) or "-").split()[0])):
+            return dict(rec)            # ids repeat in every installation, so the sample must be about this person
         first = lead["first_name"] or "there"
         return {"subject": f"Following up, {lead['company'] or 'your enquiry'}",
                 "body": f"Hi {first},\n\nThanks for getting in touch. Would a short call next week help? "
@@ -77,9 +79,10 @@ def numbers(text: str) -> list:
     return [n.rstrip(".,") for n in NUMBER.findall(text)]
 
 
-def check(draft: dict, lead: dict, allow: str = "") -> list:
+def check(draft: dict, lead: dict, allow: str = "", reply: bool = False) -> list:
     """Problems with a draft; an empty list means it can go to a person for approval.
-    `allow` is extra text whose numbers may be used (meeting times the calendar offered)."""
+    `allow` is extra text whose numbers may be used (meeting times the calendar offered).
+    An answer to someone who wrote back need not name their company again."""
     body, subject = draft.get("body", ""), draft.get("subject", "")
     text = f"{subject}\n{body}"
     low = text.lower()
@@ -87,7 +90,7 @@ def check(draft: dict, lead: dict, allow: str = "") -> list:
     if lead["first_name"] and lead["first_name"].lower() not in body.lower():
         problems.append("does not greet the lead by first name")
     core = N.company(lead["company"])            # 'Brightlane Logistics GmbH' -> 'brightlane logistics'
-    if core and core not in N.fold(text) and core.split()[0] not in N.fold(text).split():
+    if not reply and core and core not in N.fold(text) and core.split()[0] not in N.fold(text).split():
         problems.append(f"does not mention {lead['company']}")
     known = set(numbers(f"{lead['message']} {lead['title']} {lead['company']} {allow}"))   # whole numbers: "24" is not in "240"
     for num in dict.fromkeys(numbers(text)):

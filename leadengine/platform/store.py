@@ -3,6 +3,7 @@ SQLite's write lock first (BEGIN IMMEDIATE), so two processes can't both act on 
 types noted in schema comments. Records are JSON documents in typed collections, so each product
 keeps its own domain model and still gets history, search by status and a single backup file."""
 import contextlib
+import functools
 import json
 import os
 import sqlite3
@@ -47,6 +48,12 @@ MIGRATIONS = [
         "ALTER TABLE jobs ADD COLUMN lease_until REAL",
         """CREATE TABLE IF NOT EXISTS outbox (
             key TEXT PRIMARY KEY, state TEXT NOT NULL, ref TEXT, at REAL NOT NULL)""",
+    ]),
+    (5, [  # the send gate counts emails per mailbox and per company
+        "ALTER TABLE outbox ADD COLUMN sender TEXT",
+        "ALTER TABLE outbox ADD COLUMN domain TEXT",
+        "CREATE INDEX IF NOT EXISTS outbox_sender ON outbox (sender, at)",
+        "CREATE INDEX IF NOT EXISTS outbox_domain ON outbox (domain, at)",
     ]),
 ]
 
@@ -183,3 +190,16 @@ class Store:
     def set_setting(self, key, value):
         self.x("INSERT INTO settings VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
                (key, json.dumps(value), self.clock()))
+
+
+def atomic(fn):
+    """Read, decide and write in one transaction, so a click, a webhook and the worker never overwrite each other."""
+    @functools.wraps(fn)
+    def run_in_tx(self, *a, **kw):
+        with self.s.tx():
+            return fn(self, *a, **kw)
+    return run_in_tx
+
+
+def bare(row):
+    return {k: v for k, v in row.items() if not k.startswith("_")}

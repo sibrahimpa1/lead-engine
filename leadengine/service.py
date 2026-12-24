@@ -9,22 +9,24 @@ keeps failing lands in the error queue, where RevOps retries or drops it.
 """
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 import logging
 import os
 import re
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 
+from . import gate as G
 from . import normalize as N
 from . import reconcile as RC
 from . import sequences as Q
 from . import speed as SP
 from . import tuning as T
 from .crm import StoreCRM
+from .desk import LIVE, UNDO_SECONDS, DeskMixin, text_hash
 from .dedupe import load_rows
+from .drafts import ReplayDrafter
 from .drafts import check as check_draft
 from .pipeline import ROOT, run
 from .platform.access import ApiKeys, RateLimit, WebhookLog, event_id, sign, verify
@@ -33,8 +35,10 @@ from .platform.adapters import Mock
 from .platform.audit import Audit
 from .platform.auth import Forbidden, Roles
 from .platform.jobs import Jobs, Permanent
-from .platform.store import Conflict, Store
-from .qualify import Router, load_icp, score
+from .platform.store import Conflict, Store, atomic, bare
+from .qualify import load_icp, score
+from .sync import FIELDS, SyncMixin
+from .teamops import TeamMixin
 
 log = logging.getLogger("leads")
 
@@ -54,6 +58,11 @@ PERMISSIONS = {
     "keys.manage": ["RevOps admin"],
     "webhooks.manage": ["RevOps admin"],
     "export": ["Sales manager", "RevOps admin"],
+    "reply.handle": ["SDR", "Sales manager"],
+    "suppress.add": ["SDR", "Sales manager", "RevOps admin"],
+    "suppress.lift": ["Sales manager", "RevOps admin"],
+    "team.edit": ["Sales manager"],
+    "crm.resolve": ["Sales manager", "RevOps admin"],
     "read": ["SDR", "Sales manager", "RevOps admin", "Viewer"],
 }
 USERS = {"amira": {"name": "Amira Hadzic", "role": "SDR"}, "jordan": {"name": "Jordan Tate", "role": "SDR"},
@@ -63,10 +72,10 @@ USERS = {"amira": {"name": "Amira Hadzic", "role": "SDR"}, "jordan": {"name": "J
          "forms": {"name": "Web forms (service account)", "role": "Service"}}
 DEFAULT_SETTINGS = {"daily_cap": Q.DAILY_CAP, "max_attempts": 4, "webhook_secret": "demo-secret-not-a-real-key",
                     "sla_hot_minutes": 15, "sla_minutes": 240, "webhook_tolerance_seconds": 300, "rate_per_minute": 120,
-                    "alert_channel": "#sales-leads"}
-LIMITS = {"daily_cap": (1, 200), "max_attempts": (1, 8), "sla_hot_minutes": (5, 240), "sla_minutes": (15, 2400),
+                    "sla_reply_minutes": 30, "company_week_max": 4, "opt_in_countries": "DE", "alert_channel": "#sales-leads"}
+LIMITS = {"sla_reply_minutes": (5, 480), "company_week_max": (1, 50), "daily_cap": (1, 200), "max_attempts": (1, 8), "sla_hot_minutes": (5, 240), "sla_minutes": (15, 2400),
           "webhook_tolerance_seconds": (30, 3600), "rate_per_minute": (10, 10000)}
-EVENTS = ("lead.created", "lead.hot", "sequence.stopped", "sla.breached", "icp.changed")
+EVENTS = ("lead.created", "lead.hot", "reply.received", "sequence.stopped", "sla.breached", "icp.changed")
 FORM = {"email": 254, "first_name": 80, "last_name": 80, "company": 120, "title": 120, "country": 2, "phone": 40, "page": 40,
         "message": 4000, "source": 40}  # longest value accepted per field
 EMAIL = re.compile(r"[^@\s<>\"',;:()\\]{1,64}@(?:[a-z0-9-]{1,63}\.)+[a-z]{2,24}", re.I | re.ASCII)
@@ -75,19 +84,6 @@ OPEN_STATES = ("pending_approval", "needs_edit")
 ENV = {"hubspot": ["HUBSPOT_TOKEN"], "gmail": ["GMAIL_CLIENT_ID", "GMAIL_REFRESH_TOKEN"], "claude": ["ANTHROPIC_API_KEY"],
        "calendar": ["CALENDLY_WEBHOOK_SECRET"], "enrichment": ["CLEARBIT_KEY or APOLLO_KEY"], "slack": ["SLACK_BOT_TOKEN"],
        "webhooks": ["(per subscription)"]}
-
-
-def atomic(fn):
-    """Read, decide and write in one transaction, so a click, a webhook and the worker never overwrite each other."""
-    @functools.wraps(fn)
-    def run_in_tx(self, *a, **kw):
-        with self.s.tx():
-            return fn(self, *a, **kw)
-    return run_in_tx
-
-
-def bare(row):
-    return {k: v for k, v in row.items() if not k.startswith("_")}
 
 
 def clean_form(form):
@@ -163,7 +159,7 @@ class Idem(Mock):
         return {"ref": self.refs[k]}
 
 
-class Service:
+class Service(DeskMixin, TeamMixin, SyncMixin):
     def __init__(self, store=None, crm=None, bounce=()):
         self.s = store or Store()
         self.audit = Audit(self.s)
@@ -171,7 +167,7 @@ class Service:
         self.roles = Roles(USERS, PERMISSIONS)
         self.crm = crm or StoreCRM(self.s, ROOT / "data" / "crm_seed.json")
         self.adapters = {"hubspot": Mock("HubSpot CRM"), "gmail": Outbox("Gmail (rep mailboxes)", bounce),
-                         "claude": Mock("Claude (recorded drafts)"), "calendar": Mock("Calendly webhooks"), "enrichment": Mock("Firmographics (file)"),
+                         "claude": Mock("Drafts (sample text)"), "calendar": Mock("Calendly webhooks"), "enrichment": Mock("Firmographics (file)"),
                          "slack": Idem("Slack", "MSG"), "webhooks": Outbound("Outgoing webhooks")}
         self.keys = ApiKeys(self.s, self.roles)
         self.hooks = WebhookLog(self.s)
@@ -194,6 +190,20 @@ class Service:
         @self.jobs.handler("reconcile.run")
         def recon(p, job):
             return self._reconcile()
+
+        @self.jobs.handler("reply.send")
+        def reply(p, job):
+            return self._send_answer(p["reply"])
+
+        @self.jobs.handler("crm.sync")
+        def sync(p, job):
+            out = self._sync()
+            return {**out, "issues": self._reconcile()["issues"]}
+
+        @self.jobs.handler("crm.push")
+        def push(p, job):
+            self.adapters["hubspot"].call("contacts.update", email=p["email"], properties={p["field"]: p["value"]})
+            return {"pushed": p["field"]}
 
         @self.jobs.handler("lead.intake")
         def intake(p, job):
@@ -264,7 +274,7 @@ class Service:
             row = {k: (raw.get(k) or "") for k in ("id", "created_at", *FORM)}
             rows.append({**row, "id": row["id"].strip()[:40] or f"I-{p['batch'][:4]}-{i + 1}", "source": row["source"] or "csv_import"})
         stored = {r["lead"]["email"]: r for r in self.s.list("leads") if r.get("lead")}
-        res = run([r for r in rows if EMAIL.fullmatch(r["email"].strip())], self.crm, icp=self.icp)
+        res = run([r for r in rows if EMAIL.fullmatch(r["email"].strip())], self.crm, icp=self.icp, router=self._router())
         res["summary"].update(rows=len(rows), skipped=len(rows) - res["summary"]["rows"])
         fresh, merged = [], 0
         for r in res["results"]:
@@ -308,11 +318,13 @@ class Service:
 
     def _store_lead(self, r, batch, received_at):
         tgt = SP.target(r["score"], int(self.s.setting("sla_hot_minutes")), int(self.s.setting("sla_minutes")))
-        due = SP.due(datetime.strptime(received_at, "%Y-%m-%dT%H:%M"), tgt).strftime("%Y-%m-%dT%H:%M") if tgt and r["route"]["owner"] and r["status"] in OPEN_STATES else None
+        due = SP.due(datetime.strptime(received_at, "%Y-%m-%dT%H:%M"), tgt, r["lead"]["country"]).strftime("%Y-%m-%dT%H:%M") if tgt and r["route"]["owner"] and r["status"] in OPEN_STATES else None
         rec = {"batch": batch, "received_at": received_at, "sla": {"minutes": tgt, "due": due} if due else None,
                **{k: r.get(k) for k in ("id", "lead", "score", "route", "crm", "status", "draft", "draft_problems", "enrichment",
                                         "existing_contact", "merged", "merge_reasons")}}
         self.s.put("leads", r["id"], rec, status=r["status"])
+        if r["crm"]:
+            self._agree(r["lead"]["email"])
         return rec
 
     def _open_load(self):
@@ -343,13 +355,13 @@ class Service:
                 lead = {**form, "sources": [form["source"]], "phone": N.phone(form["phone"], form["country"])}
                 self._merge(bare(row), row["_status"], p["submission"], lead, repr(form["email"]))
                 self.audit.record("forms", "lead.merged", f"lead:{row['id']}", {"submission": p["submission"]}, role="Service")
+                if row["_status"] not in OPEN_STATES and (row.get("route") or {}).get("owner") and form["message"]:
+                    self._reply(self.s.get("leads", row["id"]), form["message"], f"New {form['source']} message", ask=True)
                 return {"merged_into": row["id"]}
         n = sum(self.s.counts("leads").values())
         lid = f"W-{201 + n - self._batch_leads()}"
         row = {"id": lid, "created_at": now + ":00Z", **form}
-        router = Router(self.icp)
-        router.load.update({k: v for k, v in self._open_load().items() if k in router.load})
-        res = run([row], self.crm, icp=self.icp, router=router)
+        res = run([row], self.crm, icp=self.icp, router=self._router())
         r = res["results"][0]
         rec = self._store_lead(r, "forms", now)
         self._plan([r], date.fromisoformat(now[:10]))
@@ -402,7 +414,7 @@ class Service:
     @atomic
     def check_sla(self):
         now = datetime.strptime(self._now_iso(), "%Y-%m-%dT%H:%M")
-        load, reps = self._open_load(), self.icp["routing"]["reps"]
+        load, given = self._open_load(), self._given()
         out = []
         for row in self.s.list("leads"):
             sla = row.get("sla")
@@ -411,8 +423,8 @@ class Service:
             if now <= datetime.strptime(sla["due"], "%Y-%m-%dT%H:%M"):
                 continue
             rec = {k: v for k, v in row.items() if not k.startswith("_")}
-            late = SP.business_minutes(datetime.strptime(sla["due"], "%Y-%m-%dT%H:%M"), now)
-            sug = SP.suggest(rec["lead"], rec["route"]["owner"], reps, self.icp["routing"], load)
+            late = SP.business_minutes(datetime.strptime(sla["due"], "%Y-%m-%dT%H:%M"), now, rec["lead"]["country"])
+            sug = self._someone_else(rec, load, given)
             rec["escalated"] = {"at": self._now_iso(), "late_minutes": late, "suggest": sug}
             self.s.put("leads", rec["id"], rec, status=row["_status"])
             name = f"{rec['lead']['first_name']} {rec['lead']['last_name']}"
@@ -425,6 +437,18 @@ class Service:
             self.emit("sla.breached", {"lead": rec["id"], "owner": rec["route"]["owner"], "late_minutes": late,
                                        "suggest": (sug or {}).get("rep")}, key=rec["id"])
             out.append(rec["id"])
+        for row in self.s.list("replies", status="open"):
+            if row.get("escalated") or not row.get("sla") or now <= datetime.strptime(row["sla"]["due"], "%Y-%m-%dT%H:%M"):
+                continue
+            country = self.s.get("leads", row["lead"])["lead"]["country"]
+            late = SP.business_minutes(datetime.strptime(row["sla"]["due"], "%Y-%m-%dT%H:%M"), now, country)
+            self.s.put("replies", row["id"], {**bare(row), "escalated": {"at": self._now_iso(), "late_minutes": late}}, status="open")
+            self.audit.record("system", "sla.breached", f"reply:{row['id']}", {"owner": row["owner"], "late_minutes": late}, role="system")
+            self.jobs.enqueue("slack.alert", {"key": f"sla:{row['id']}", "channel": self.s.setting("alert_channel"),
+                                              "text": f"{row['name']} ({row['company']}) replied and has waited {late} min past the {row['sla']['minutes']}-minute target"},
+                              key=f"slack:sla:{row['id']}")
+            self.emit("sla.breached", {"lead": row["lead"], "reply": row["id"], "owner": row["owner"], "late_minutes": late}, key=row["id"])
+            out.append(row["id"])
         return {"escalated": out}
 
     @atomic
@@ -432,32 +456,60 @@ class Service:
         role = self._role(who)
         if not self.roles.can(who, "lead.reassign"):
             self._deny(who, "lead.reassign", f"lead:{lid}", f"{role} cannot reassign leads")
-        reps = self.icp["routing"]["reps"]
-        if rep not in reps:
+        if rep not in self.team["reps"]:
             raise ValueError(f"unknown rep {rep}")
         row = self.s.get("leads", lid)
         if row is None:
             raise KeyError(lid)
-        rec = {k: v for k, v in row.items() if not k.startswith("_")}
-        old = rec["route"]["owner"]
+        if expect_version is not None and row["_version"] != expect_version:
+            raise Conflict(f"lead {lid} changed (version {row['_version']}, you had {expect_version})")
+        old = (row.get("route") or {}).get("owner")
         if old == rep:
             raise ValueError("already theirs")
-        old_name = rec["route"]["owner_name"]
-        rec["route"] = {"owner": rep, "owner_name": reps[rep]["name"], "reason": f"reassigned by {self.roles.user(who)['name']} from {old_name}"}
-        self.s.put("leads", lid, rec, status=row["_status"], expect_version=expect_version)
+        if row["_status"] == "disqualified":
+            raise ValueError("a disqualified lead has no owner")
+        rec = self._reassign(who, row, rep, f"reassigned by {self.roles.user(who)['name']}")
+        self.audit.record(who, "lead.reassigned", f"lead:{lid}", {"from": old, "to": rep}, role=role)
+        return rec
+
+    def _reassign(self, who, row, rep, reason):
+        rec = self._move(row["id"], rep, reason)
+        email = row["lead"]["email"]
+        contact = self.crm.contacts.get(email)
+        base = self.s.get("sync_base", email) or {}
+        if contact and contact.get("owner") not in (rep, base.get("owner")) and base:
+            return rec     # HubSpot's owner was changed meanwhile too: the next sync asks a person instead of overwriting it
+        if contact and contact.get("owner") != rep:
+            self.crm.contacts[email] = {**contact, "owner": rep, "changed_by": "Relay"}
+            self._set_base(email, "owner", rep)
+            self.jobs.enqueue("crm.push", {"email": email, "field": "owner", "value": rep})
+        return rec
+
+    def _move(self, lid, rep, reason):
+        """The lead, its sequence, its open replies and the signature go to another rep."""
+        row = self.s.get("leads", lid)
+        rec, name = bare(row), self.team["reps"][rep]["name"]
+        old_name = (rec.get("route") or {}).get("owner_name")
+        rec["route"] = {"owner": rep, "owner_name": name, "reason": reason + (f" from {old_name}" if old_name else ""), "considered": []}
+        if row["_status"] == "queued":
+            rec["status"] = "nurture"
+        self.s.put("leads", lid, rec, status=row["_status"])
         seq_row = self.s.get("sequences", lid)
         if seq_row:
-            seq = {k: v for k, v in seq_row.items() if not k.startswith("_")}
+            seq = bare(seq_row)
             seq["owner"] = rep
             for st in seq["steps"]:
-                st["body"] = st["body"].replace(old_name, reps[rep]["name"])
+                if st["state"] == "sent" or not old_name:
+                    continue
+                kept = "approved_hash" in st and st["approved_hash"] == text_hash(st)
+                st["body"] = st["body"].replace(old_name, name)
                 st["problems"] = check_draft(st, rec["lead"])
+                if kept:
+                    st["approved_hash"] = text_hash(st)   # only the signature changed
             self.s.put("sequences", lid, seq, status=seq_row["_status"])
-        contact = self.crm.contacts.get(rec["lead"]["email"])
-        if contact:
-            self.crm.contacts[rec["lead"]["email"]] = {**contact, "owner": rep}
-        self.adapters["hubspot"].call("contacts.update", email=rec["lead"]["email"], owner=rep)
-        self.audit.record(who, "lead.reassigned", f"lead:{lid}", {"from": old, "to": rep}, role=role)
+        for r in self.s.list("replies", status="open"):
+            if r["lead"] == lid:
+                self.s.put("replies", r["id"], {**bare(r), "owner": rep}, status="open")
         return rec
 
     def speed(self):
@@ -593,9 +645,31 @@ class Service:
         return csvsafe.write(rows)
 
     def schedule(self):
-        """The worker's tick: the speed-to-lead check every five minutes (idempotent per slot)."""
+        """The worker's tick: people who asked for later, and the response check every five minutes (idempotent per slot)."""
         now = self.s.clock()
+        with self.s.tx():
+            self._wake()
+            self._place_waiting()
         self.jobs.enqueue("sla.check", {}, key=time.strftime("sla:%Y-%m-%dT%H:", time.gmtime(now)) + f"{int(now // 60 % 60) // 5 * 5:02d}")
+
+    def _place_waiting(self):
+        """Leads that arrived when everyone was full get an owner as soon as someone has room."""
+        for row in self.s.list("leads", status="queued"):
+            router = self._router()
+            rec = bare(row)
+            route = router.route(rec["lead"], rec["score"], None, G.domain_of(rec["lead"]["email"]))
+            if not route["owner"]:
+                continue
+            draft = ReplayDrafter().draft({**rec["lead"], "id": rec["id"]}, route)
+            problems = check_draft(draft, rec["lead"])
+            rec.update(route=route, draft=draft, draft_problems=problems, status="needs_edit" if problems else "pending_approval")
+            self._store_lead(rec, rec["batch"], rec["received_at"])
+            contact = self.crm.contacts.get(rec["lead"]["email"])
+            if contact and not contact.get("owner"):
+                self.crm.contacts[rec["lead"]["email"]] = {**contact, "owner": route["owner"]}
+                self._agree(rec["lead"]["email"])
+            self._plan([rec], self._today())
+            self.audit.record("system", "lead.placed", f"lead:{rec['id']}", {"owner": route["owner"]}, role="system")
 
     # ---------- sequences ----------
     @atomic
@@ -648,17 +722,58 @@ class Service:
             raise ValueError(f"sequence is {seq['state']}")
         if any(s["problems"] for s in seq["steps"]):
             raise ValueError("a step fails the checks; edit it first")
-        seq["state"], seq["approved_by"] = "active", who
-        self.s.put("sequences", seq_id, seq, status="active", expect_version=expect_version)   # approve what you read, not a newer edit
         lead = self.s.get("leads", seq_id)
+        g = self.gate(seq, seq["steps"][0], lead) if lead else None
+        if g and g["verdict"] == "block":
+            raise ValueError(g["why"])
+        if lead:
+            self._time_first(seq, lead)
+        seq.update(state="active", approved_by=who, approvals=seq.get("approvals", 0) + 1)
+        for st in seq["steps"]:
+            st["approved_hash"] = text_hash(st)
+        self.s.put("sequences", seq_id, seq, status="active", expect_version=expect_version)   # approve what you read, not a newer edit
         if lead and not lead.get("responded_at"):
-            rec = {k: v for k, v in lead.items() if not k.startswith("_")}
+            rec = bare(lead)
             rec["responded_at"] = self._now_iso()
             rec["response_minutes"] = SP.business_minutes(datetime.strptime(rec["received_at"], "%Y-%m-%dT%H:%M"),
-                                                          datetime.strptime(rec["responded_at"], "%Y-%m-%dT%H:%M")) if rec.get("received_at") else None
+                                                          datetime.strptime(rec["responded_at"], "%Y-%m-%dT%H:%M"), rec["lead"]["country"]) if rec.get("received_at") else None
             self.s.put("leads", seq_id, rec, status="approved")
         self.audit.record(who, "sequence.approved", f"seq:{seq_id}", {"lead": seq["email"], "steps": len(seq["steps"])}, role=role)
         return seq
+
+    def _time_first(self, seq, lead_row):
+        """Someone who wrote to us gets the first email now, or when their working day starts; an import keeps its planned slot."""
+        first, now, country = seq["steps"][0], self._now(), lead_row["lead"]["country"]
+        if lead_row["batch"] != "forms" and first["send_at"] > now.strftime(G.FMT):
+            return
+        soon = now + timedelta(seconds=UNDO_SECONDS)
+        age = (now.replace(tzinfo=None) - datetime.strptime(lead_row["received_at"], "%Y-%m-%dT%H:%M")).total_seconds() / 60
+        if G.in_hours(soon, country) or age <= G.JUST_WROTE:
+            local = soon.astimezone(Q.zone(country))
+        else:
+            local = datetime.strptime(G.next_window(now, country), G.FMT).replace(tzinfo=timezone.utc).astimezone(Q.zone(country))
+        first.update(Q.at_local(local.date(), country, local.hour, local.minute))
+        Q.keep_gaps(seq, country)
+
+    @atomic
+    def unapprove(self, who, seq_id):
+        """Undo an approval, possible until the first email has left."""
+        seq = self._seq(seq_id)
+        self._own(who, "sequence.approve", seq["owner"], f"seq:{seq_id}")
+        if seq["state"] != "active" or any(st["state"] == "sent" for st in seq["steps"]) \
+                or self.s.x("SELECT 1 FROM outbox WHERE key=?", (seq["steps"][0]["key"],)).fetchone():
+            raise ValueError("the first email has left already")
+        for st in seq["steps"]:
+            st["state"] = "scheduled"
+            st.pop("approved_hash", None)
+        seq.pop("approved_by", None)
+        self.s.put("sequences", seq_id, {**seq, "state": "awaiting approval"}, status="awaiting approval")
+        lead = self.s.get("leads", seq_id)
+        if lead and lead["_status"] == "approved":
+            rec = bare(lead)
+            rec.update(responded_at=None, response_minutes=None, status="pending_approval")
+            self.s.put("leads", seq_id, rec, status="pending_approval")
+        self.audit.record(who, "sequence.unapproved", f"seq:{seq_id}", {}, role=self._role(who))
 
     @atomic
     def dispatch(self):
@@ -670,51 +785,71 @@ class Service:
             for st in seq["steps"]:
                 if st["state"] == "scheduled" and st["send_at"] <= now:
                     st["state"] = "queued"
-                    self.jobs.enqueue("sequence.send", {"seq": seq["lead"], "n": st["n"]}, key=f"send:{st['key']}", max_attempts=self.s.setting("max_attempts"))
+                    self.jobs.enqueue("sequence.send", {"seq": seq["lead"], "n": st["n"]}, key=f"send:{st['key']}:{st['send_at']}:{seq.get('approvals', 1)}", max_attempts=self.s.setting("max_attempts"))
                     queued += 1
-            self.s.put("sequences", seq["lead"], seq, status=row["_status"])
+                    self.s.put("sequences", seq["lead"], seq, status=row["_status"])
         return queued
 
-    def _claim(self, seq_id, n):
-        """Decide in one transaction that this email goes out now, and write that down before it does."""
+    def _claim(self, key, sender, to):
+        """Write down that this email is leaving, before it does. False when it already left."""
+        row = self.s.x("SELECT state FROM outbox WHERE key=?", (key,)).fetchone()
+        if row and row["state"] == "sending":
+            raise Permanent("a worker stopped while sending this email: look in the sent folder, then retry or drop it")
+        if row is None:
+            self.s.x("INSERT INTO outbox (key, state, at, sender, domain) VALUES (?,?,?,?,?)", (key, "sending", self.s.clock(), sender, G.domain_of(to)))
+        return row is None
+
+    def _mail(self, key, to, sender):
+        """The mailbox has no idempotency key, so an email whose outcome is unknown is never sent again by itself."""
+        try:
+            r = self.adapters["gmail"].call("messages.send", to=to, key=key, frm=sender)
+        except TimeoutError:
+            raise Permanent("the mailbox did not answer in time: look in the sent folder, then retry or drop it")
+        except Exception:  # refused, so not sent: give the claim back
+            self.s.x("DELETE FROM outbox WHERE key=? AND state='sending'", (key,))
+            raise
+        self.s.x("UPDATE outbox SET state='sent', ref=?, at=? WHERE key=?", (r["ref"], self.s.clock(), key))
+        return r
+
+    def _deliver(self, key, to, sender):
         with self.s.tx():
+            new = self._claim(key, sender, to)
+        return self._mail(key, to, sender) if new else {"ref": self.s.x("SELECT ref FROM outbox WHERE key=?", (key,)).fetchone()["ref"]}
+
+    def _send(self, seq_id, n):
+        with self.s.tx():   # the gate and the claim see the same moment
             seq = self._seq(seq_id)
             st = seq["steps"][n - 1]
             if seq["state"] != "active" or st["state"] in ("cancelled", "sent"):
-                return seq, st, seq["state"]
-            row = self.s.x("SELECT state FROM outbox WHERE key=?", (st["key"],)).fetchone()
-            if row and row["state"] == "sending":
-                raise Permanent("a worker stopped while sending this email: look in the sent folder, then retry or drop it")
-            if row is None:
-                self.s.x("INSERT INTO outbox (key, state, at) VALUES (?,?,?)", (st["key"], "sending", self.s.clock()))
-            return seq, st, None
-
-    def _send(self, seq_id, n):
-        """The mailbox has no idempotency key, so an email whose outcome is unknown is never sent again by itself."""
-        seq, st, skip = self._claim(seq_id, n)
-        if skip:
-            return {"skipped": skip}
+                return {"skipped": seq["state"]}
+            lead = self.s.get("leads", seq_id)
+            if not self.s.x("SELECT 1 FROM outbox WHERE key=?", (st["key"],)).fetchone():
+                g = self.gate(seq, st, lead)
+                if g["verdict"] != "send":
+                    return self._held(seq, st, g, lead["lead"])
+            new = self._claim(st["key"], seq["owner"], seq["email"])
         try:
-            r = self.adapters["gmail"].call("messages.send", to=seq["email"], key=st["key"], frm=seq["owner"])
-        except TimeoutError:
-            raise Permanent("the mailbox did not answer in time: look in the sent folder, then retry or drop it")
-        except Exception as e:  # refused, so not sent: give the claim back
-            with self.s.tx():
-                self.s.x("DELETE FROM outbox WHERE key=? AND state='sending'", (st["key"],))
-                if isinstance(e, Permanent):
-                    seq = Q.stop(self._seq(seq_id), "bounced", time.strftime("%Y-%m-%d %H:%M", time.gmtime(self.s.clock())))
-                    seq["steps"][n - 1]["state"] = "failed"
-                    self.s.put("sequences", seq_id, seq, status="stopped")
-                    self.audit.record("system", "sequence.stopped", f"seq:{seq_id}", {"event": "bounced", "lead": seq["email"]}, role="system")
+            r = self._mail(st["key"], seq["email"], seq["owner"]) if new else {"ref": self.s.x("SELECT ref FROM outbox WHERE key=?", (st["key"],)).fetchone()["ref"]}
+        except Permanent as e:
+            if "unavailable" in str(e):
+                self._bounced(seq_id, n)
             raise
         with self.s.tx():
-            self.s.x("UPDATE outbox SET state='sent', ref=?, at=? WHERE key=?", (r["ref"], self.s.clock(), st["key"]))
             seq = self._seq(seq_id)   # read again: a reply may have stopped it while the email was on its way
             seq["steps"][n - 1].update(state="sent", message=r["ref"])
+            seq["steps"][n - 1].pop("held", None)
             if seq["state"] == "active" and all(x["state"] in ("sent", "cancelled") for x in seq["steps"]):
                 seq["state"] = "completed"
             self.s.put("sequences", seq_id, seq, status=seq["state"].split(":")[0])
         return {"sent": r["ref"], "step": n}
+
+    @atomic
+    def _bounced(self, seq_id, n):
+        seq = Q.stop(self._seq(seq_id), "bounced", self.stamp())
+        seq["steps"][n - 1]["state"] = "failed"
+        self.s.put("sequences", seq_id, seq, status="stopped")
+        self._suppress(seq["email"], "the address does not exist", "system", source="bounce")
+        self.audit.record("system", "sequence.stopped", f"seq:{seq_id}", {"event": "bounced", "lead": seq["email"]}, role="system")
 
     @atomic
     def stop_sequence(self, who, seq_id, why):
@@ -722,9 +857,10 @@ class Service:
         if not self.roles.can(who, "sequence.stop"):
             self._deny(who, "sequence.stop", f"seq:{seq_id}", f"{role} cannot stop sequences")
         seq = self._seq(seq_id)
+        row_status = self.s.get("sequences", seq_id)["_status"]
         if seq["owner"] != who and not self.roles.can(who, "sequence.stop_any"):
             self._deny(who, "sequence.stop", f"seq:{seq_id}", f"owned by {seq['owner']}; only the owner, a sales manager or RevOps stops it")
-        if seq["state"] not in ("active", "awaiting approval"):
+        if row_status not in LIVE:
             raise ValueError(f"sequence is {seq['state']}")
         why = str(why)[:200]
         for st in seq["steps"]:
@@ -755,10 +891,22 @@ class Service:
         """Recorded and applied in one transaction, so a crash in between can't lose an unsubscribe."""
         if not self.hooks.once("mailbox", event_id("mailbox", ev, body)):
             return {"stopped": None, "duplicate": True}
-        at, email, stopped = time.strftime("%Y-%m-%d %H:%M", time.gmtime(self.s.clock())), N.email(ev["email"]), []
+        email, stopped = N.email(ev["email"]), []
+        lead = next((r for r in self.s.list("leads") if r.get("lead") and r["lead"]["email"] == email), None)
+        live = [r["lead"] for r in self.s.list("sequences") if r["email"] == email and r["_status"] in LIVE]
+        if ev["type"] == "replied" and isinstance(ev.get("text"), str) and ev["text"].strip() and lead and (lead.get("route") or {}).get("owner"):
+            r = self._reply(lead, ev["text"], ev.get("subject", ""))
+            self.emit("reply.received", {"lead": lead["id"], "reply": r["id"], "kind": r["kind"] if r["sure"] else "unsure", "email": email}, key=r["id"])
+            now = self.s.get("sequences", lead["id"])
+            return {"stopped": lead["id"] if now and now["_status"] == "stopped" and live else None, "event": "replied", "reply": r["id"], "kind": r["kind"], "sure": r["sure"]}
+        if ev["type"] in ("unsubscribed", "bounced"):   # kept for good: a new import or form must not start again
+            self._suppress(email, "unsubscribed" if ev["type"] == "unsubscribed" else "the address does not exist", "webhook", source="event")
+            if lead and ev["type"] == "unsubscribed":
+                self.jobs.enqueue("crm.push", {"email": email, "field": "hs_email_optout", "value": "true"})
+            return {"stopped": live[0], "event": ev["type"]} if live else {"stopped": None}
         for row in self.s.list("sequences"):
-            if row["email"] == email and row["_status"] in ("active", "awaiting approval"):
-                self.s.put("sequences", row["lead"], Q.stop(bare(row), ev["type"], at), status="stopped")
+            if row["lead"] in live:
+                self.s.put("sequences", row["lead"], Q.stop(bare(row), ev["type"], self.stamp()), status="stopped")
                 self.audit.record("webhook", "sequence.stopped", f"seq:{row['lead']}", {"event": ev["type"], "lead": email}, role="Service")
                 self.emit("sequence.stopped", {"lead": row["lead"], "event": ev["type"], "email": email}, key=row["lead"])
                 stopped.append(row["lead"])
@@ -771,14 +919,15 @@ class Service:
 
     @atomic
     def _reconcile(self):
-        results = [bare(row) for row in self.s.list("leads")]
-        issues = RC.run(list(self.crm.contacts.values()), list(self.crm.companies.values()), results, self.icp["routing"]["reps"])
+        live = {r["lead"] for r in self.s.list("sequences") if r["_status"] in LIVE}
+        results = [{**bare(row), "status": "pending_approval" if row["id"] in live else row["_status"]} for row in self.s.list("leads")]
+        issues = RC.run(list(self.crm.contacts.values()), list(self.crm.companies.values()), results, self.team["reps"])
         found = set()
         for iss in issues:   # the id comes from the problem, so the next run recognises it and a new one is never hidden
             iid = "R-" + hashlib.sha256("|".join((iss["kind"], iss["target"], iss.get("other", ""))).encode()).hexdigest()[:6]
             found.add(iid)
             old = self.s.get("issues", iid)
-            if old is None or old["_status"] == "gone" or (old["_status"] == "open" and bare(old) != {"id": iid, **iss}):
+            if old is None or old["_status"] == "gone" or (old["_status"] == "fixed" and iss["safe"]) or (old["_status"] == "open" and bare(old) != {"id": iid, **iss}):
                 self.s.put("issues", iid, {"id": iid, **iss}, status="open")
         for row in self.s.list("issues", status="open"):
             if row["id"] not in found:
@@ -804,13 +953,16 @@ class Service:
         c = self.crm.contacts.get(iss["target"])
         if c is None:
             raise ValueError("the contact is no longer in the CRM")
+        field, value = ("owner" if iss["kind"] == "no_owner" else "lead_score"), iss["value"]
         if iss["kind"] == "no_owner":
             if c.get("owner"):
                 raise Conflict(f"{c['owner']} owns this contact now")
             self.crm.contacts[iss["target"]] = {**c, "owner": iss["value"]}
         elif iss["kind"] == "stale_score":
             self.crm.contacts[iss["target"]] = {**c, "lead_score": iss["value"]}
-        self.adapters["hubspot"].call("contacts.update", email=iss["target"])
+        if self.s.get("sync_base", iss["target"]):
+            self._set_base(iss["target"], field, value)
+        self.jobs.enqueue("crm.push", {"email": iss["target"], "field": field, "value": value})
         clean = {k: v for k, v in iss.items() if not k.startswith("_")}
         self.s.put("issues", iid, {**clean, "fixed_by": who}, status="fixed")
         self.audit.record(who, "crm.fixed", f"issue:{iid}", {"kind": iss["kind"], "contact": iss["target"], "value": iss.get("value")}, role=role)
@@ -837,6 +989,8 @@ class Service:
         if what == "retry" and job["kind"] == "sequence.send":   # a person looked and says it was not sent
             st = self._seq(job["payload"]["seq"])["steps"][job["payload"]["n"] - 1]
             self.s.x("DELETE FROM outbox WHERE key=? AND state='sending'", (st["key"],))
+        if what == "retry" and job["kind"] == "reply.send":
+            self.s.x("DELETE FROM outbox WHERE key LIKE ? AND state='sending'", (f"%:reply:{job['payload']['reply']}",))
         getattr(self.jobs, what)(job_id, who)
         return self.jobs.get(job_id)
 
@@ -855,6 +1009,10 @@ class Service:
                 raise ValueError(f"{key} must be a whole number")
             if not lo <= value <= hi:
                 raise ValueError(f"{key} must be between {lo} and {hi}")
+        elif key == "opt_in_countries":
+            if not isinstance(value, str) or not re.fullmatch(r"\s*([A-Za-z]{2}(\s*,\s*[A-Za-z]{2})*)?\s*", value):
+                raise ValueError("list two-letter country codes, like DE, AT")
+            value = ", ".join(c.strip().upper() for c in value.split(",") if c.strip())
         elif not isinstance(value, str) or not value.strip() or len(value) > 200:
             raise ValueError(f"{key} must be text")
         elif key == "webhook_secret" and len(value) < 16:
@@ -868,8 +1026,20 @@ class Service:
     def integrations(self):
         return [dict(a.status(), key=k, needs=ENV[k]) for k, a in self.adapters.items()]
 
+    def desk_context(self):
+        """What the desk needs next to each open item: the gate's answer for the first email, and meeting times per rep."""
+        out = {}
+        for r in self.s.list("leads"):
+            seq = self.s.get("sequences", r["id"])
+            if r["_status"] in OPEN_STATES and seq:
+                out[r["id"]] = {"gate": self.gate(seq, seq["steps"][0], r)}
+        for r in self.s.list("replies", status="open"):
+            country = self.s.get("leads", r["lead"])["lead"]["country"]
+            out[r["id"]] = {"slots": {k: self.slots(k, country) for k in self.team["reps"]}}
+        return out
+
     def snapshot(self):
-        clean = lambda r: {k: v for k, v in r.items() if k != "_version"}  # noqa: E731
+        clean = lambda r: {k: v for k, v in r.items() if k != "_version"} | {"version": r["_version"]}  # noqa: E731
         settings = {k: ("(set)" if "secret" in k else self.s.setting(k)) for k in DEFAULT_SETTINGS}
         settings["icp_version"] = int(self.s.setting("icp_version") or 1)
         return {"sequences": [clean(r) for r in self.s.list("sequences")], "issues": [clean(r) for r in self.s.list("issues")],
@@ -878,9 +1048,27 @@ class Service:
                 "roles": self.roles.matrix(), "users": self.roles.users, "settings": settings,
                 "leads": [clean(r) for r in self.s.list("leads")], "speed": self.speed(), "icp_analysis": self.icp_analysis(),
                 "icp": self.icp, "keys": self.keys.list(), "subscriptions": self.subscriptions(), "webhook_events": self.hooks.recent(100),
+                "replies": [clean(r) for r in self.s.list("replies")],
+                "suppressions": [clean(r) for r in self.s.list("suppressions")],
+                "conflicts": [clean(r) for r in self.s.list("conflicts")], "sync_log": [clean(r) for r in self.s.list("sync_log")],
+                "sync": {"policy": self.policy(), "at": self.s.setting("synced_at"), "fields": FIELDS},
+                "team": {"plan": self.team, "version": self.team_version(), "versions": [clean(r) for r in self.s.list("team_versions")],
+                         "given": self._given()},
+                "desk": self.desk_context(),
                 "alerts": [dict(c) for c in self.adapters["slack"].calls], "deliveries": [dict(c) for c in self.adapters["webhooks"].calls],
                 "limits": {k: list(v) for k, v in LIMITS.items()}, "event_types": list(EVENTS), "schema_version": self.s.schema_version(),
                 "desk_view": getattr(self, "desk_view", None)}
+
+
+    def state(self, who):
+        """What the web page shows, without what this role may not open."""
+        snap = self.snapshot()
+        for j in snap["jobs"]:
+            j["payload"] = {k: v for k, v in j["payload"].items() if k not in ("csv", "form", "url", "body")}
+        if not self.roles.can(who, "webhooks.manage"):
+            snap.update(keys=[], subscriptions=[], webhook_events=[], deliveries=[])
+        snap.update(me=who, now=self._now_iso(), sent=self.s.x("SELECT COUNT(*) FROM outbox WHERE state='sent'").fetchone()[0])
+        return snap
 
 
 def demo_run(path=":memory:"):

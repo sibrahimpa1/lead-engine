@@ -1,0 +1,11 @@
+{
+ "note": "Working hours and shares on top of the reps in icp.json. Hours are local to each rep. The sales manager publishes later versions.",
+ "reps": {
+  "amira": {"tz": "Europe/Sarajevo", "days": [0, 1, 2, 3, 4], "hours": [8.5, 17], "share": 1, "away": []},
+  "luka": {"tz": "Europe/Zagreb", "days": [0, 1, 2, 3, 4], "hours": [9, 17.5], "share": 1, "away": []},
+  "jordan": {"tz": "America/New_York", "days": [0, 1, 2, 3, 4], "hours": [9, 17.5], "share": 1, "away": []},
+  "priya": {"tz": "America/Chicago", "days": [0, 1, 2, 3, 4], "hours": [9, 18], "share": 1, "away": []},
+  "mateo": {"tz": "Europe/Madrid", "days": [0, 1, 2, 3, 4], "hours": [9, 18], "share": 1, "away": []}
+ },
+ "rules": {"hot_to_senior": true, "help_across": false}
+}

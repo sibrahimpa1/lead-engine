@@ -27,7 +27,7 @@ jobs:
       - run: pip install pytest "fastapi<0.130" "httpx<0.29"
       - name: Tests
         run: python -m pytest -q
-      - name: Offline demo (synthetic leads, fake HubSpot, recorded drafts)
+      - name: Offline demo (synthetic leads, fake HubSpot, sample drafts)
         run: python -m leadengine demo --out out --site out/site/index.html
       - name: Worker tick
         run: LEADS_DB=out/worker.db python -m leadengine worker --once

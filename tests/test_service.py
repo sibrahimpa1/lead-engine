@@ -36,9 +36,9 @@ def test_daily_cap_spreads_sends(svc):
 
 
 def test_batch_is_idempotent_and_survives_rate_limit(svc):
-    batches = svc.s.list("batches")
+    batches = [b for b in svc.s.list("batches") if b["source"] == "trade show list + web forms"]
     assert len(batches) == 1
-    job = next(j for j in svc.jobs.list() if j["kind"] == "batch.run")
+    job = min((j for j in svc.jobs.list() if j["kind"] == "batch.run"), key=lambda j: j["id"])
     assert job["status"] == "done" and job["attempts"] == 2
     assert any(a["action"] == "batch.duplicate" for a in svc.audit.entries())
 

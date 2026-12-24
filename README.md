@@ -34,6 +34,10 @@ reserved `.example` domain. It contains no client code.
 | Response desk | Open leads by time left on their target; edit a blocked draft with the checks running as you type; approve; escalation with a suggested rep |
 | Single-lead intake | `POST /api/leads` with an API key and an Idempotency-Key, deduplicated against every stored lead, through the same scoring and routing |
 | Speed to lead | Targets in business hours, one escalation per lead to Slack and a webhook, reassignment by the sales manager, response times per rep |
+| Replies | Each reply is read by rules that show the words they used: an opt-out suppresses the address, an absence moves the next email, "ask me in February" comes back that day, a named colleague is offered as a lead, a question goes to the desk with a 30-minute target. Unclear ones wait for a person |
+| Send check | At the moment of sending: do-not-contact list, consent on record, customer, approved text, a colleague waiting for an answer, caps, working hours |
+| Team plan | Working hours, absences, shares and rules per rep; the last four weeks replayed under a changed plan; versioned publishing; handover of an absent rep's work |
+| CRM sync | Per-field three-way merge with HubSpot, conflicts settled by a person, every change undoable |
 | ICP tuning | Meeting rates per scoring value against its points, proposals only with enough leads and a clear difference, a what-if on today's queue, versioned apply by RevOps |
 | Capture and clean | Form, webinar, chat and CSV rows become one record per person, with the reason for every merge |
 | Enrich and score | Company data with its source, and a 0 to 100 score against your ideal customer profile, with a reason for every point |
@@ -57,7 +61,7 @@ The live demo opens on the response desk with a short tour. Use "Acting as" in t
 an SDR, the sales manager (reassigns), RevOps (applies an ICP) or a viewer.
 
 The demo needs no API key and no CRM account. It writes to a fake CRM in `out/`, and the email
-drafts come from `recordings/drafts.json`.
+drafts come from `data/drafts.json`.
 
 Live mode:
 
@@ -129,7 +133,7 @@ rows → normalise → dedupe and merge → enrich (with source) → score (with
 - An existing customer goes to their account owner and gets no sales email.
 - A lead from a country no rep covers goes to the fallback owner, or waits in the queue when
   that owner is full.
-- Two recorded drafts are blocked by the checks. One claims "35%", which the lead never said.
+- Two sample drafts are blocked by the checks. One claims "35%", which the lead never said.
   The other offers a 20% discount.
 - Running the batch a second time creates nothing, updates nothing, and leaves every record
   unchanged.
@@ -297,7 +301,7 @@ leadengine/site.py        builds the static demo in site/
 icp.json                  ideal customer profile and routing rules
 data/                     synthetic leads, company data and CRM seed (make_synthetic.py);
                           crm_drift.json holds the hand edits the reconciliation finds
-recordings/drafts.json    recorded model drafts for the offline demo
+data/drafts.json          sample drafts for the offline demo
 ```
 
 ## License

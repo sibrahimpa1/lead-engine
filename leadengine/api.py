@@ -12,10 +12,21 @@ Start it with LEADS_SERVICE=1 uvicorn leadengine.api:app
     PUT  /api/sequences/{lead}/steps/{n}   edit a draft step; the checks run again
     POST /api/events                  reply, meeting, unsubscribe, bounce: HMAC-SHA256 over
                                       "<X-Timestamp>.<body>" in X-Signature, 5-minute window, once per id
+    POST /api/sequences/{lead}/unapprove   undo, until the first email has left
+    GET  /api/replies                 what came back and how it was read; POST /api/replies/{id}/
+                                      answer|read-as|refer|dismiss|undo
+    GET  /api/suppressions            the do-not-contact list; POST adds, POST /api/suppressions/{id}/lift
+    POST /api/leads/{id}/consent      record how an imported lead agreed to be contacted
+    GET  /api/team                    the plan: hours, absences, shares, rules; PUT publishes (If-Match)
+    POST /api/team/try                the last four weeks again under another plan
+    POST /api/team/{rep}/cover        hand a rep's open work to the others; POST /api/team/restore/{version}
+    POST /api/sync                    two-way CRM sync; GET /api/conflicts, POST /api/conflicts/resolve,
+                                      POST /api/sync/log/{id}/undo, PUT /api/sync/policy/{field}
+    GET  /api/state                   everything the web page shows, for the caller's role
     GET  /api/icp/analysis            outcomes per scoring factor and proposed weights
     POST /api/icp/what-if             which leads in the queue would change tier
     POST /api/icp/apply               RevOps applies chosen proposals (If-Match: ICP version)
-    POST /api/webhooks                subscribe a URL to lead.created, lead.hot, sequence.stopped,
+    POST /api/webhooks                subscribe a URL to lead.created, lead.hot, sequence.stopped, reply.received,
                                       sla.breached, icp.changed (signed X-Relay-Signature)
     POST /api/keys                    create an API key; DELETE /api/keys/{id} revokes it
     GET  /api/export/{leads|sequences|audit}.csv
@@ -235,6 +246,108 @@ def make_app(svc=None):
         svc.jobs.run_due()
         return r
 
+    @app.post("/api/sequences/{lead}/unapprove")
+    def unapprove(lead: str, x_user: str = Depends(identity)):
+        guard(svc.unapprove, x_user, lead)
+        return {"ok": True}
+
+    @app.get("/api/replies")
+    def replies(x_user: str = Depends(identity), status: str = None):
+        read(x_user)
+        return [bare(r) | {"version": r["_version"], "status": r["_status"]} for r in svc.s.list("replies", status=status)]
+
+    @app.post("/api/replies/{rid}/{what}")
+    def reply_action(rid: str, what: str, body: dict = Body(default={}), x_user: str = Depends(identity), if_match: str = Header(None)):
+        v = version(if_match)
+        if what == "answer":
+            guard(svc.answer, x_user, rid, *need(body, "subject", "body"), expect_version=v)
+        elif what == "read-as":
+            guard(svc.read_as, x_user, rid, need(body, "kind")[0], body.get("until"), expect_version=v)
+        elif what == "refer":
+            r = guard(svc.refer, x_user, rid, body)
+            svc.jobs.run_due()
+            return r
+        elif what == "dismiss":
+            guard(svc.dismiss, x_user, rid, body.get("note", ""))
+        elif what == "undo":
+            guard(svc.take_back, x_user, rid)
+        else:
+            raise HTTPException(404, "answer, read-as, refer, dismiss or undo")
+        r = svc.s.get("replies", rid)
+        return {"id": rid, "status": r["_status"], "kind": r["kind"], "effect": r["effect"], "version": r["_version"]}
+
+    @app.get("/api/suppressions")
+    def suppressions(x_user: str = Depends(identity)):
+        read(x_user)
+        return [bare(r) | {"status": r["_status"]} for r in svc.s.list("suppressions")]
+
+    @app.post("/api/suppressions", status_code=201)
+    def suppress(body: dict = Body(...), x_user: str = Depends(identity)):
+        return guard(svc.suppress, x_user, *need(body, "value", "reason"))
+
+    @app.post("/api/suppressions/{key}/lift")
+    def lift(key: str, body: dict = Body(...), x_user: str = Depends(identity)):
+        guard(svc.lift, x_user, key, need(body, "note")[0])
+        return {"ok": True}
+
+    @app.post("/api/leads/{lid}/consent")
+    def consent(lid: str, body: dict = Body(...), x_user: str = Depends(identity)):
+        guard(svc.record_consent, x_user, lid, need(body, "how")[0])
+        return {"ok": True}
+
+    @app.get("/api/team")
+    def team(x_user: str = Depends(identity)):
+        read(x_user)
+        return {"plan": svc.team, "version": svc.team_version()}
+
+    @app.put("/api/team")
+    def publish(body: dict = Body(...), x_user: str = Depends(identity), if_match: str = Header(None)):
+        return guard(svc.publish_plan, x_user, need(body, "plan")[0], version(if_match))
+
+    @app.post("/api/team/try")
+    def try_plan(body: dict = Body(...), x_user: str = Depends(identity)):
+        return guard(svc.try_plan, x_user, need(body, "plan")[0])
+
+    @app.post("/api/team/restore/{old}")
+    def restore(old: int, x_user: str = Depends(identity), if_match: str = Header(None)):
+        return guard(svc.restore_plan, x_user, old, version(if_match))
+
+    @app.post("/api/team/{rep}/cover")
+    def cover(rep: str, x_user: str = Depends(identity)):
+        r = guard(svc.cover, x_user, rep)
+        svc.jobs.run_due()
+        return r
+
+    @app.post("/api/sync")
+    def sync(x_user: str = Depends(identity)):
+        r = guard(svc.run_sync, x_user)
+        svc.jobs.run_due()
+        return dict(r, result=(svc.jobs.get(r["id"]) or {}).get("result"))
+
+    @app.get("/api/conflicts")
+    def conflicts(x_user: str = Depends(identity)):
+        read(x_user)
+        return [bare(r) | {"status": r["_status"]} for r in svc.s.list("conflicts")]
+
+    @app.post("/api/conflicts/resolve")
+    def resolve(body: dict = Body(...), x_user: str = Depends(identity)):
+        r = guard(svc.resolve, x_user, *need(body, "ids", "take"), value=body.get("value"))
+        svc.jobs.run_due()
+        return r
+
+    @app.post("/api/sync/log/{log_id}/undo")
+    def undo_sync(log_id: str, x_user: str = Depends(identity)):
+        return guard(svc.undo_sync, x_user, log_id)
+
+    @app.put("/api/sync/policy/{field}")
+    def sync_policy(field: str, body: dict = Body(...), x_user: str = Depends(identity)):
+        return guard(svc.set_policy, x_user, field, need(body, "policy")[0])
+
+    @app.get("/api/state")
+    def state(x_user: str = Depends(identity)):
+        read(x_user)
+        return svc.state(x_user)
+
     @app.get("/api/webhooks")
     def hooks(x_user: str = Depends(identity)):
         guard(svc.roles.require, x_user, "webhooks.manage")
@@ -275,6 +388,11 @@ def make_app(svc=None):
     @app.post("/api/issues/{iid}/fix")
     def fix(iid: str, x_user: str = Depends(identity)):
         return guard(svc.apply_fix, x_user, iid)
+
+    @app.post("/api/issues/{iid}/resolve")
+    def resolve_issue(iid: str, body: dict = Body(default={}), x_user: str = Depends(identity)):
+        guard(svc.resolve_issue, x_user, iid, body.get("note", "handled by hand"))
+        return {"ok": True}
 
     @app.get("/api/errors")
     def errors(x_user: str = Depends(identity)):

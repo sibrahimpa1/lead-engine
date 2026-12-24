@@ -86,11 +86,40 @@ def plan(results: list, start: date, cap: int = DAILY_CAP, booked: dict | None =
     return seqs
 
 
+def reschedule(seq: dict, first: date, country: str, cap: int, booked_days: dict) -> dict:
+    """Move the waiting emails so the next one leaves on `first` or later; the business days between them stay."""
+    waiting = [s for s in seq["steps"] if s["state"] == "scheduled"]
+    per_day = dict(booked_days)
+    for s in waiting:
+        day = business_days(first, STEP_DAYS[s["n"] - 1] - STEP_DAYS[waiting[0]["n"] - 1])
+        while per_day.get((seq["owner"], day), 0) >= cap:
+            day = business_days(day, 1)
+        per_day[(seq["owner"], day)] = per_day.get((seq["owner"], day), 0) + 1
+        s.update(at_local(day, country))
+        s.pop("held", None)
+    return seq
+
+
+def keep_gaps(seq: dict, country: str) -> None:
+    """After one email was held, push the later ones back so none overtakes it or follows too soon."""
+    prev = None
+    for s in seq["steps"]:
+        if s["state"] not in ("scheduled", "sent", "queued"):
+            continue
+        day = date.fromisoformat(s["local"][:10])
+        if prev and s["state"] == "scheduled":
+            least = business_days(prev[1], STEP_DAYS[s["n"] - 1] - STEP_DAYS[prev[0] - 1])
+            if day < least:
+                s.update(at_local(least, country))
+                day = least
+        prev = (s["n"], day)
+
+
 def booked(seqs: list) -> dict:
     out: dict = {}
     for q in seqs:
         for st in q["steps"]:
-            if st["state"] in ("scheduled", "sent"):
+            if st["state"] in ("scheduled", "queued", "sent"):
                 k = (q["owner"], date.fromisoformat(st["local"][:10]))
                 out[k] = out.get(k, 0) + 1
     return out
