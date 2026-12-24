@@ -1,6 +1,7 @@
 """One batch: rows -> people -> enrich -> score -> route -> CRM upsert -> draft -> checks -> approval queue."""
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 from . import normalize as N
@@ -54,7 +55,7 @@ def run(rows: list, crm, drafter=None, icp: dict | None = None, firmo: Firmograp
                "crm": {k: ops.count(k) for k in ("create", "update", "noop")},
                "drafts_pending": sum(r["status"] == "pending_approval" for r in results),
                "drafts_blocked": sum(r["status"] == "needs_edit" for r in results),
-               "owners": dict(router.load)}
+               "owners": {**{k: 0 for k in router.load}, **Counter(r["route"]["owner"] for r in results if r["route"]["owner"])}}
     return {"summary": summary, "results": results}
 
 

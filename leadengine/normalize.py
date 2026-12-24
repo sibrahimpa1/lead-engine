@@ -69,6 +69,20 @@ def phone(raw: str, country: str = "") -> str:
     return digits
 
 
+COUNTRY = {n: code for code, names in {
+    "DE": "germany deutschland", "NL": "netherlands the_netherlands nederland holland", "SE": "sweden sverige", "FR": "france frankreich", "ES": "spain espana spanien",
+    "IT": "italy italia italien", "CZ": "czechia czech_republic", "GB": "united_kingdom uk great_britain england scotland wales", "IE": "ireland",
+    "US": "united_states united_states_of_america usa u.s. u.s.a. america", "CA": "canada", "AU": "australia", "AT": "austria oesterreich", "CH": "switzerland schweiz",
+    "BE": "belgium belgie", "DK": "denmark danmark", "NO": "norway norge", "FI": "finland", "PL": "poland polska", "PT": "portugal", "BR": "brazil brasil",
+    "IN": "india", "NZ": "new_zealand", "SG": "singapore", "JP": "japan"}.items() for n in names.split()}
+
+
+def country(raw: str) -> str:
+    """The two-letter code. Files and CRMs say 'Germany' or 'de'; the opt-in rule, the clock and the territory go by the code."""
+    raw = (raw or "").strip()
+    return raw.upper() if len(raw) == 2 and raw.lower() != "uk" else COUNTRY.get(re.sub(r"\s+", "_", fold(raw)), raw)
+
+
 def looks_like_junk(first: str, last: str, raw_email: str, company_name: str) -> bool:
     words = {fold(first), fold(last), fold(company_name), email(raw_email).split("@")[0]}
     return bool(words & JUNK_WORDS) or domain(raw_email) in {"test.com", "example.com"}

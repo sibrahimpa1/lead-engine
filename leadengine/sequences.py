@@ -21,7 +21,7 @@ TZ = {"DE": "Europe/Berlin", "NL": "Europe/Amsterdam", "SE": "Europe/Stockholm",
 STEP_DAYS = [0, 3, 7]
 DAILY_CAP = 3          # per rep per day in the demo; 30 to 50 is usual for a warmed mailbox
 STOP = {"replied": "replied", "meeting_booked": "booked a meeting", "unsubscribed": "unsubscribed", "bounced": "bounced"}
-HOLIDAYS = {"2026-12-24", "2026-12-25", "2026-12-26", "2026-12-31", "2027-01-01"}
+HOLIDAYS = {f"{y}-{d}" for y in range(2026, 2041) for d in ("01-01", "12-24", "12-25", "12-26", "12-31")}
 
 
 def business_days(start: date, n: int) -> date:
@@ -50,7 +50,7 @@ def at_local(day: date, country: str, hour: int = 9, minute: int = 30) -> dict:
 
 def follow_ups(lead: dict, first: dict, rep_name: str) -> list:
     """The two follow-ups, written from the lead record only, so code can check every fact."""
-    name, company = lead["first_name"], lead["company"]
+    name, company = lead["first_name"] or "there", lead["company"] or "your team"
     return [
         first,
         {"subject": f"Re: {first['subject']}",

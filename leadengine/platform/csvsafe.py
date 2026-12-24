@@ -16,4 +16,4 @@ def write(rows):
         w = csv.DictWriter(buf, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows({k: cell(v) for k, v in r.items()} for r in rows)
-    return buf.getvalue()
+    return buf.getvalue().encode("utf-8", "replace").decode("utf-8")

@@ -109,8 +109,9 @@ data/                                            synthetic leads, replies, draft
   real account here, and CI does not run them.
 - The drafts in the demo are sample text, not model output.
 - Reply rules are English only. `data/replies.json` is a regression set, not a measure of accuracy.
-- The team replay uses synthetic arrivals and a simple model of how long an answer takes. Compare plans with
-  it; don't read it as a forecast.
+- The team replay uses a synthetic month until the desk has 50 leads of its own, and a simple model of how
+  long an answer takes. Compare plans with it; don't read it as a forecast.
+- The scoring page compares against a synthetic outcome history on every install.
 - The opt-in rule per country is a setting, not legal advice.
 - SQLite and one worker suit one team. More would need Postgres.
 - Sign-in is by API key. There is no single sign-on.

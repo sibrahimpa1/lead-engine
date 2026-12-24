@@ -36,6 +36,7 @@ Start it with LEADS_SERVICE=1 uvicorn leadengine.api:app
     GET  /api/health                  the process is up; GET /api/ready: the database takes writes
 """
 import os
+import json
 import time
 
 try:
@@ -99,7 +100,12 @@ def make_app(svc=None):
     from .platform.logs import RECENT
 
     svc = svc or Service()
-    app = FastAPI(title="Relay lead engine API", version="4.0")
+    class Ascii(JSONResponse):
+        """Half of an emoji in one message can't be written as UTF-8; escaped, it can't take the whole page down."""
+        def render(self, content):
+            return json.dumps(content, allow_nan=False, separators=(",", ":")).encode("ascii")
+
+    app = FastAPI(title="Relay lead engine API", version="4.0", default_response_class=Ascii)
     app.add_middleware(Limits)
     strangers = RateLimit(svc.s.clock, per_minute=30)
 
@@ -144,6 +150,9 @@ def make_app(svc=None):
         for k in keys:
             if k not in body:
                 raise HTTPException(422, f"missing {k}")
+            want = {"rep": str, "user": str, "kind": str, "csv": str, "proposals": list}.get(k)
+            if want and not isinstance(body[k], want) or want is list and not all(isinstance(x, str) for x in body[k]):
+                raise HTTPException(422, f"{k} must be {'text' if want is str else 'a list of text'}")
         return [body[k] for k in keys]
 
     def read(who):
@@ -206,7 +215,6 @@ def make_app(svc=None):
     @app.post("/api/leads", status_code=202)
     def new_lead(body: dict = Body(...), x_user: str = Depends(identity), idempotency_key: str = Header(None)):
         import hashlib
-        import json
         sub = idempotency_key or "sub_" + hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:12]
         r = guard(svc.intake, x_user, body, sub)
         svc.jobs.run_due()

@@ -42,7 +42,7 @@ def check_plan(plan: dict, old: dict) -> None:
     """ValueError with the field that is wrong. People can't be added or removed here, only their hours and shares."""
     if not isinstance(plan, dict) or set(plan) != {"reps", "rules", "fallback"} or not isinstance(plan["reps"], dict) or set(plan["reps"]) != set(old["reps"]):
         raise ValueError("a plan lists the same reps as before, plus rules and fallback")
-    if plan["fallback"] not in plan["reps"] or not isinstance(plan["rules"], dict) or set(plan["rules"]) != set(old["rules"]) \
+    if not isinstance(plan["fallback"], str) or plan["fallback"] not in plan["reps"] or not isinstance(plan["rules"], dict) or set(plan["rules"]) != set(old["rules"]) \
             or not all(isinstance(v, bool) for v in plan["rules"].values()):
         raise ValueError("unknown rule or fallback rep")
     num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)  # noqa: E731
@@ -244,7 +244,7 @@ def simulate(plan: dict, arrivals: list, targets=(15, 240)) -> dict:
 
     def place(i, t):
         at, terr, hot, work, account = arrivals[i]
-        d = due(at, targets[0 if hot else 1], CLOCK[terr])
+        d = due(at, targets[0 if hot else 1], CLOCK.get(terr, "UTC"))
         rep = assign({"terr": terr, "hot": hot, "due": max(d, t), "account": account}, plan, load, given, t)["owner"]
         if rep is None:
             return False
@@ -279,7 +279,7 @@ def simulate(plan: dict, arrivals: list, targets=(15, 240)) -> dict:
             rep, i = what
             busy[rep] = False
             load[rep] -= 1
-            done.append((i, rep, desk_minutes(arrivals[i][0], t, CLOCK[arrivals[i][1]])))
+            done.append((i, rep, desk_minutes(arrivals[i][0], t, CLOCK.get(arrivals[i][1], "UTC"))))
             waiting[:] = [w for w in waiting if not place(w, t)]
             wake(rep, t)
     hot = sorted(m for i, _, m in done if arrivals[i][2])
@@ -291,6 +291,7 @@ def simulate(plan: dict, arrivals: list, targets=(15, 240)) -> dict:
             "by_rep": {k: {"leads": given[k], "inside": sum(1 for i, r, m in done if r == k and m <= targets[0 if arrivals[i][2] else 1])} for k in reps}}
 
 
+@functools.lru_cache(maxsize=2)
 def past_arrivals(seed: int = 11) -> list:
     """Four weeks of synthetic arrivals, 19 October to 13 November 2026. Europe writes in its working day, America
     in its own, and a few forms come in at night."""

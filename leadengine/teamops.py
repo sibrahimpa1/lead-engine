@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
 
 from . import team as TM
 from .platform.store import Conflict, atomic, bare
 from .qualify import territory
 
 OPEN_LEADS = ("pending_approval", "needs_edit")
+ENOUGH, TYPICAL = 50, 12   # leads before the replay uses the team's own; minutes a lead takes when nobody measured it
 
 
 class TeamMixin:
@@ -30,6 +32,16 @@ class TeamMixin:
             if o and (r.get("received_at") or "") >= since and r["_status"] != "disqualified":
                 out[o] = out.get(o, 0) + 1
         return out
+
+    def arrivals(self):
+        """What the replay runs on: this team's own last four weeks once there are enough of them, a sample month until then."""
+        since = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(self.s.clock() - 28 * 86400))
+        own = []
+        for r in self.s.list("leads"):
+            if r.get("lead") and (r.get("received_at") or "") >= since and r["score"]["qualified"]:
+                own.append([TM.minute(datetime.strptime(r["received_at"], "%Y-%m-%dT%H:%M")), territory(r["lead"]["country"], self.icp) or None, bool(r["score"]["hot"]), TYPICAL,
+                            r["route"]["owner"] if r["route"]["reason"].startswith("existing account") and r["route"]["owner"] in self.team["reps"] else None])
+        return (sorted(own, key=lambda a: a[0]), False) if len(own) >= ENOUGH else (TM.past_arrivals(), True)
 
     def _router(self):
         from . import normalize as N
@@ -56,7 +68,7 @@ class TeamMixin:
         """The last four weeks again, under the current plan and under this one. Changes nothing."""
         self.roles.require(who, "read")
         TM.check_plan(plan, self.team)
-        a, targets = TM.past_arrivals(), self._targets()
+        a, targets = self.arrivals()[0], self._targets()
         return {"now": TM.simulate(self.team, a, targets), "plan": TM.simulate(plan, a, targets), "options": TM.options(plan, a, targets)}
 
     @atomic

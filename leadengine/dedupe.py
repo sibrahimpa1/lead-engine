@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -32,11 +33,23 @@ class Lead:
         return N.domain(self.key)
 
 
+ALIAS = {"e_mail": "email", "email_address": "email", "firstname": "first_name", "lastname": "last_name", "company_name": "company",
+         "job_title": "title", "jobtitle": "title", "phone_number": "phone"}
+
+
 def load_rows(path: Path | None, text: str | None = None) -> list:
-    if text is not None:
-        return list(csv.DictReader(io.StringIO(text)))
-    with open(path, newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
+    """A CSV as people save it: Excel puts a byte order mark first and, in much of Europe, semicolons between the cells."""
+    if text is None:
+        text = Path(path).read_bytes().decode("utf-8-sig")
+    text = text.lstrip("\ufeff")
+    head = text.split("\n", 1)[0]
+    rows = csv.reader(io.StringIO(text, newline=""), delimiter=max(",;\t", key=head.count))
+    try:
+        keys = [re.sub(r"[\s-]+", "_", k.strip().lower()) for k in next(rows, [])]
+        keys = [ALIAS.get(k, k) for k in keys]
+        return [dict(zip(keys, r + [""] * (len(keys) - len(r)))) for r in rows if r]
+    except csv.Error as e:
+        raise ValueError(f"this is not a readable CSV file: {e}")
 
 
 def group(rows: list) -> list:
@@ -90,6 +103,7 @@ def merge(rows: list) -> dict:
         else:
             out[f] = vals[-1]
     out["email"] = N.email(rows[-1]["email"])
+    out["country"] = N.country(out["country"])
     out["phone"] = N.phone(out["phone"], out["country"])
     out["sources"] = sorted({r["source"] for r in rows})
     out["first_seen"] = rows[0]["created_at"]

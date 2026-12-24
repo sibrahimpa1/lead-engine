@@ -24,8 +24,8 @@ from . import sequences as Q
 from . import speed as SP
 from . import tuning as T
 from .crm import StoreCRM
-from .desk import LIVE, UNDO_SECONDS, DeskMixin, text_hash
-from .dedupe import load_rows
+from .desk import LIVE, OPEN_STATES, UNDO_SECONDS, DeskMixin, text_hash
+from .dedupe import INTENT_RANK, load_rows
 from .drafts import BANNED, MAX_WORDS, ReplayDrafter
 from .drafts import check as check_draft
 from .pipeline import ROOT, run
@@ -38,7 +38,6 @@ from .platform.jobs import Jobs, Permanent
 from .platform.store import Conflict, Store, atomic, bare
 from .qualify import load_icp, score
 from .sync import FIELDS, SyncMixin
-from .team import past_arrivals
 from .teamops import TeamMixin
 
 log = logging.getLogger("leads")
@@ -81,7 +80,6 @@ FORM = {"email": 254, "first_name": 80, "last_name": 80, "company": 120, "title"
         "message": 4000, "source": 40}  # longest value accepted per field
 EMAIL = re.compile(r"[^@\s<>\"',;:()\\]{1,64}@(?:[a-z0-9-]{1,63}\.)+[a-z]{2,24}", re.I | re.ASCII)
 MAX_ROWS = 5000
-OPEN_STATES = ("pending_approval", "needs_edit")
 ENV = {"hubspot": ["HUBSPOT_TOKEN"], "gmail": ["GMAIL_CLIENT_ID", "GMAIL_REFRESH_TOKEN"], "claude": ["ANTHROPIC_API_KEY"],
        "calendar": ["CALENDLY_WEBHOOK_SECRET"], "enrichment": ["CLEARBIT_KEY or APOLLO_KEY"], "slack": ["SLACK_BOT_TOKEN"],
        "webhooks": ["(per subscription)"]}
@@ -99,6 +97,7 @@ def clean_form(form):
         if not isinstance(v, str):
             raise ValueError(f"{k} must be text")
         v = "".join(c for c in v if ord(c) >= 32 or (k == "message" and c == "\n")).strip()
+        v = N.country(v) if k == "country" else v
         if len(v) > longest:
             raise ValueError(f"{k} is longer than {longest} characters")
         out[k] = v
@@ -107,7 +106,6 @@ def clean_form(form):
         raise ValueError(f"missing {', '.join(missing)}")
     if not EMAIL.fullmatch(out["email"]):
         raise ValueError("email is not a valid address")
-    out["country"] = out["country"].upper()
     out["source"] = out["source"] or "webform"
     return out
 
@@ -174,6 +172,7 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
         self.hooks = WebhookLog(self.s)
         self.limits = RateLimit(self.s.clock, per_minute=120)
         self.allow_user_header = False
+        self.demo = False
         self.history = T.history()
         for k, v in DEFAULT_SETTINGS.items():
             if self.s.setting(k) is None:
@@ -254,6 +253,8 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
         except (TypeError, ValueError):
             raise ValueError("start must be a date like 2026-11-16")
         rows = load_rows(None, text=csv_text)
+        if not isinstance(source, str):
+            raise ValueError("source must be text")
         if not rows or "email" not in rows[0]:
             raise ValueError("the file needs a header row with an email column")
         if len(rows) > MAX_ROWS:
@@ -273,7 +274,7 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
         rows = []
         for i, raw in enumerate(load_rows(None, text=p["csv"])):
             row = {k: (raw.get(k) or "") for k in ("id", "created_at", *FORM)}
-            rows.append({**row, "id": row["id"].strip()[:40] or f"I-{p['batch'][:4]}-{i + 1}", "source": row["source"] or "csv_import"})
+            rows.append({**row, "id": re.sub(r"[^A-Za-z0-9]+", "-", row["id"]).strip("-")[:40] or f"I-{p['batch'][:4]}-{i + 1}", "source": row["source"] or "csv_import"})
         stored = {r["lead"]["email"]: r for r in self.s.list("leads") if r.get("lead")}
         res = run([r for r in rows if EMAIL.fullmatch(r["email"].strip())], self.crm, icp=self.icp, router=self._router())
         res["summary"].update(rows=len(rows), skipped=len(rows) - res["summary"]["rows"])
@@ -282,10 +283,10 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
             old = stored.get(r["lead"]["email"])
             if old:                                        # known from an earlier file or form: one person stays one lead
                 self._merge(bare(old), old["_status"], ", ".join(r["merged"]), r["lead"], f"file {p['batch']}")
+                self._second_look(old["id"])
                 merged += 1
                 continue
-            if self.s.get("leads", r["id"]):               # another file used the same row id for someone else
-                r["id"] = f"{r['id']}-{p['batch'][:4]}"
+            r["id"] = self._free_id(r["id"], p["batch"][:4])   # another row or file used this id for someone else
             self._store_lead(r, p["batch"], self._now_iso())
             fresh.append(r)
         planned = self._plan(fresh, date.fromisoformat(p["start"]))
@@ -311,7 +312,45 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
             old["message"] = " / ".join(dict.fromkeys(m for m in (old["message"], lead["message"]) if m))
         for k in ("title", "phone", "country"):
             old[k] = lead[k] or old[k]
+        for k in ("last_name", "company"):
+            old[k] = old[k] or lead.get(k, "")
+        old["page"] = max(old["page"], lead.get("page", ""), key=lambda v: INTENT_RANK.get(v, 0))
         self.s.put("leads", rec["id"], rec, status=status)
+
+    def _free_id(self, want, tag):
+        lid, n = want, 1
+        while self.s.get("leads", lid):
+            lid, n = f"{want}-{tag}" + (f"-{n}" if n > 1 else ""), n + 1
+        return lid
+
+    def _second_look(self, lid):
+        """Someone we had put aside wrote again. What they say now may make them worth an answer; the clock starts now."""
+        row = self.s.get("leads", lid)
+        if row["_status"] not in ("nurture", "disqualified"):
+            return None
+        rec, email = bare(row), row["lead"]["email"]
+        rec["score"] = score(rec["lead"], rec.get("enrichment") or {}, self.icp, self.crm.contacts.get(email))
+        if not rec["score"]["qualified"]:
+            self.s.put("leads", lid, rec, status=row["_status"])
+            return None
+        rec = self._place(rec, self._now_iso())
+        self.audit.record("system", "lead.qualified", f"lead:{lid}", {"score": rec["score"]["score"], "owner": rec["route"]["owner"]}, role="system")
+        return rec
+
+    def _place(self, rec, received_at, route=None):
+        """An owner, a draft and a sequence for a lead that had none. Without room it waits in the queue."""
+        lead = rec["lead"]
+        route = route or self._router().route(lead, rec["score"], None, G.domain_of(lead["email"]))
+        draft = ReplayDrafter().draft({**lead, "id": rec["id"]}, route) if route["owner"] else None
+        problems = check_draft(draft, lead) if draft else []
+        rec.update(route=route, draft=draft, draft_problems=problems, status="queued" if not draft else "needs_edit" if problems else "pending_approval")
+        out = self._store_lead(rec, rec["batch"], received_at)
+        contact = self.crm.contacts.get(lead["email"])
+        if route["owner"] and contact and not contact.get("owner"):
+            self.crm.contacts[lead["email"]] = {**contact, "owner": route["owner"]}
+            self._agree(lead["email"])
+        self._plan([rec], self._today())
+        return out
 
     # ---------- single leads (web forms, chat) ----------
     def _now_iso(self):
@@ -322,7 +361,8 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
         due = SP.due(datetime.strptime(received_at, "%Y-%m-%dT%H:%M"), tgt, r["lead"]["country"]).strftime("%Y-%m-%dT%H:%M") if tgt and r["route"]["owner"] and r["status"] in OPEN_STATES else None
         rec = {"batch": batch, "received_at": received_at, "sla": {"minutes": tgt, "due": due} if due else None,
                **{k: r.get(k) for k in ("id", "lead", "score", "route", "crm", "status", "draft", "draft_problems", "enrichment",
-                                        "existing_contact", "merged", "merge_reasons")}}
+                                        "existing_contact", "merged", "merge_reasons")},
+               **{k: r[k] for k in ("consent", "lifecycle") if r.get(k)}}
         self.s.put("leads", r["id"], rec, status=r["status"])
         if r["crm"]:
             self._agree(r["lead"]["email"])
@@ -356,11 +396,14 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
                 lead = {**form, "sources": [form["source"]], "phone": N.phone(form["phone"], form["country"])}
                 self._merge(bare(row), row["_status"], p["submission"], lead, repr(form["email"]))
                 self.audit.record("forms", "lead.merged", f"lead:{row['id']}", {"submission": p["submission"]}, role="Service")
-                if row["_status"] not in OPEN_STATES and (row.get("route") or {}).get("owner") and form["message"]:
+                again = self._second_look(row["id"])
+                if again:
+                    self._announce(again)
+                elif row["_status"] not in OPEN_STATES and (row.get("route") or {}).get("owner") and form["message"]:
                     self._reply(self.s.get("leads", row["id"]), form["message"], f"New {form['source']} message", ask=True)
                 return {"merged_into": row["id"]}
         n = sum(self.s.counts("leads").values())
-        lid = f"W-{201 + n - self._batch_leads()}"
+        lid = self._free_id(f"W-{201 + n - self._batch_leads()}", "web")
         row = {"id": lid, "created_at": now + ":00Z", **form}
         res = run([row], self.crm, icp=self.icp, router=self._router())
         r = res["results"][0]
@@ -368,16 +411,19 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
         self._plan([r], date.fromisoformat(now[:10]))
         self.audit.record("forms", "lead.received", f"lead:{lid}", {"submission": p["submission"], "score": r["score"]["score"],
                           "owner": r["route"]["owner"], "status": r["status"]}, role="Service")
-        brief = {"id": lid, "email": email, "company": row["company"], "score": r["score"]["score"], "owner": r["route"]["owner"],
-                 "status": r["status"], "due": (rec["sla"] or {}).get("due")}
+        self._announce(rec)
+        return {"lead": lid, "status": r["status"], "score": r["score"]["score"], "owner": r["route"]["owner"]}
+
+    def _announce(self, r):
+        lid, lead, due = r["id"], r["lead"], (r["sla"] or {}).get("due")
+        brief = {"id": lid, "email": lead["email"], "company": lead["company"], "score": r["score"]["score"], "owner": r["route"]["owner"], "status": r["status"], "due": due}
         self.emit("lead.created", brief, key=lid)
         if r["score"]["hot"] and r["route"]["owner"]:
             self.emit("lead.hot", brief, key=lid)
             self.jobs.enqueue("slack.alert", {"key": f"hot:{lid}", "channel": self.s.setting("alert_channel"),
-                                              "text": f"Hot lead {lid}: {row['first_name']} {row['last_name']} at {row['company']} (score {r['score']['score']}) "
-                                                      f"for {r['route']['owner_name']}, answer by {(rec['sla'] or {}).get('due', '')[11:]} UTC"},
+                                              "text": f"Hot lead {lid}: {lead['first_name']} {lead['last_name']} at {lead['company']} (score {r['score']['score']}) "
+                                                      f"for {r['route']['owner_name']}, answer by {(due or '')[11:]} UTC"},
                               key=f"slack:hot:{lid}")
-        return {"lead": lid, "status": r["status"], "score": r["score"]["score"], "owner": r["route"]["owner"]}
 
     def _batch_leads(self):
         return sum(1 for r in self.s.list("leads") if not r["id"].startswith("W-"))
@@ -492,26 +538,36 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
         rec, name = bare(row), self.team["reps"][rep]["name"]
         old_name = (rec.get("route") or {}).get("owner_name")
         rec["route"] = {"owner": rep, "owner_name": name, "reason": reason + (f" from {old_name}" if old_name else ""), "considered": []}
-        if row["_status"] == "queued":
-            rec["status"] = "nurture"
+        if row["_status"] == "queued":                   # it waited for an owner: now it gets its draft and its clock too
+            return self._place(rec, rec["received_at"], rec["route"])
         self.s.put("leads", lid, rec, status=row["_status"])
         seq_row = self.s.get("sequences", lid)
         if seq_row:
             seq = bare(seq_row)
             seq["owner"] = rep
-            for st in seq["steps"]:
-                if st["state"] == "sent" or not old_name:
-                    continue
-                kept = "approved_hash" in st and st["approved_hash"] == text_hash(st)
-                st["body"] = st["body"].replace(old_name, name)
-                st["problems"] = check_draft(st, rec["lead"])
-                if kept:
-                    st["approved_hash"] = text_hash(st)   # only the signature changed
+            self._sign(seq["steps"], old_name, name, rec["lead"])
             self.s.put("sequences", lid, seq, status=seq_row["_status"])
-        for r in self.s.list("replies", status="open"):
+        for r in self.s.list("replies"):
             if r["lead"] == lid:
-                self.s.put("replies", r["id"], {**bare(r), "owner": rep}, status="open")
+                new = bare(r)
+                if new.get("before"):                    # what a correction would bring back
+                    self._sign(new["before"]["steps"], old_name, name, rec["lead"])
+                if r["_status"] in ("open", "waiting"):
+                    new["owner"] = rep
+                if new.get("before") or r["_status"] in ("open", "waiting"):
+                    self.s.put("replies", r["id"], new, status=r["_status"])
         return rec
+
+    @staticmethod
+    def _sign(steps, old_name, name, lead):
+        for st in steps:
+            if st["state"] == "sent" or not old_name:
+                continue
+            kept = "approved_hash" in st and st["approved_hash"] == text_hash(st)
+            st["body"] = st["body"].replace(old_name, name)
+            st["problems"] = check_draft(st, lead)
+            if kept:
+                st["approved_hash"] = text_hash(st)      # only the signature changed
 
     def speed(self):
         rows = [r for r in self.s.list("leads") if r.get("sla") or r.get("responded_at")]
@@ -658,20 +714,11 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
     def _place_waiting(self):
         """Leads that arrived when everyone was full get an owner as soon as someone has room."""
         for row in self.s.list("leads", status="queued"):
-            router = self._router()
             rec = bare(row)
-            route = router.route(rec["lead"], rec["score"], None, G.domain_of(rec["lead"]["email"]))
+            route = self._router().route(rec["lead"], rec["score"], None, G.domain_of(rec["lead"]["email"]))
             if not route["owner"]:
                 continue
-            draft = ReplayDrafter().draft({**rec["lead"], "id": rec["id"]}, route)
-            problems = check_draft(draft, rec["lead"])
-            rec.update(route=route, draft=draft, draft_problems=problems, status="needs_edit" if problems else "pending_approval")
-            self._store_lead(rec, rec["batch"], rec["received_at"])
-            contact = self.crm.contacts.get(rec["lead"]["email"])
-            if contact and not contact.get("owner"):
-                self.crm.contacts[rec["lead"]["email"]] = {**contact, "owner": route["owner"]}
-                self._agree(rec["lead"]["email"])
-            self._plan([rec], self._today())
+            self._place(rec, rec["received_at"], route)
             self.audit.record("system", "lead.placed", f"lead:{rec['id']}", {"owner": route["owner"]}, role="system")
 
     # ---------- sequences ----------
@@ -860,18 +907,15 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
         if not self.roles.can(who, "sequence.stop"):
             self._deny(who, "sequence.stop", f"seq:{seq_id}", f"{role} cannot stop sequences")
         seq = self._seq(seq_id)
-        row_status = self.s.get("sequences", seq_id)["_status"]
+        row = self.s.get("sequences", seq_id)
         if seq["owner"] != who and not self.roles.can(who, "sequence.stop_any"):
             self._deny(who, "sequence.stop", f"seq:{seq_id}", f"owned by {seq['owner']}; only the owner, a sales manager or RevOps stops it")
-        if row_status not in LIVE:
+        if row["_status"] not in LIVE:
             raise ValueError(f"sequence is {seq['state']}")
         why = str(why)[:200]
-        for st in seq["steps"]:
-            if st["state"] in ("scheduled", "queued"):
-                st["state"] = "cancelled"
-        seq["state"] = f"stopped: {why}"
-        self.s.put("sequences", seq_id, seq, status="stopped")
+        seq = self._halt(row, why)
         self.audit.record(who, "sequence.stopped", f"seq:{seq_id}", {"why": why, "lead": seq["email"]}, role=role)
+        self._tell_stopped(seq, why)
         return seq
 
     # ---------- mailbox and calendar events ----------
@@ -909,9 +953,9 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
             return {"stopped": live[0], "event": ev["type"]} if live else {"stopped": None}
         for row in self.s.list("sequences"):
             if row["lead"] in live:
-                self.s.put("sequences", row["lead"], Q.stop(bare(row), ev["type"], self.stamp()), status="stopped")
+                self._halt(row, Q.STOP[ev["type"]])
                 self.audit.record("webhook", "sequence.stopped", f"seq:{row['lead']}", {"event": ev["type"], "lead": email}, role="Service")
-                self.emit("sequence.stopped", {"lead": row["lead"], "event": ev["type"], "email": email}, key=row["lead"])
+                self._tell_stopped(row, ev["type"])
                 stopped.append(row["lead"])
         return {"stopped": stopped[0], "event": ev["type"]} if stopped else {"stopped": None}
 
@@ -1056,7 +1100,7 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
                 "conflicts": [clean(r) for r in self.s.list("conflicts")], "sync_log": [clean(r) for r in self.s.list("sync_log")],
                 "sync": {"policy": self.policy(), "at": self.s.setting("synced_at"), "fields": FIELDS},
                 "team": {"plan": self.team, "version": self.team_version(), "versions": [clean(r) for r in self.s.list("team_versions")],
-                         "given": self._given(), "arrivals": past_arrivals()},
+                         "given": self._given(), **dict(zip(("arrivals", "sample"), self.arrivals()))}, "demo": self.demo,
                 "rules": {"banned": BANNED, "max_words": MAX_WORDS, "holidays": sorted(Q.HOLIDAYS), "tz": Q.TZ},
                 "desk": self.desk_context(),
                 "alerts": [dict(c) for c in self.adapters["slack"].calls], "deliveries": [dict(c) for c in self.adapters["webhooks"].calls],

@@ -27,6 +27,7 @@ class Week:
     def __init__(self, path):
         self.clock = [MONDAY]
         self.svc = Service(Store(path, clock=lambda: self.clock[0]), bounce={"liam@fennick.example"})
+        self.svc.demo = True
 
     def run_on(self):
         self.clock = Running(self.clock[0])

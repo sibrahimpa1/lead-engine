@@ -4,7 +4,8 @@
 const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const BOOT = JSON.parse($("#data").textContent), LIVE = !!BOOT.live;
-let S = LIVE ? null : BOOT, t0 = Date.now(), me = "nora", key = "", busy = false;
+const DEMO = () => !LIVE || S.demo;
+let S = LIVE ? null : BOOT, down = false, t0 = Date.now(), me = "nora", key = "", busy = false;
 const ui = { text: {}, sel: null, all: true, leads: { q: "", status: "", owner: "", stage: "" }, from: "", plan: null, picks: new Set(), rows: new Set(), show: {} };
 
 // ---------- time (UTC unless it says otherwise) ----------
@@ -26,10 +27,10 @@ const full = l => `${l.lead.first_name} ${l.lead.last_name}`.trim() || l.lead.em
 const role = () => S.users[me]?.role, can = a => S.roles.actions[a]?.[S.roles.roles.indexOf(role())] || false;
 const mine = owner => owner === me || can("sequence.approve_any");
 const OPEN = ["pending_approval", "needs_edit"], LIVESEQ = ["active", "awaiting approval", "paused"];
-const STATUS = { pending_approval: "To approve", needs_edit: "Needs an edit", approved: "In sequence", nurture: "Nurture", disqualified: "Disqualified", queued: "No owner yet" };
+const STATUS = { pending_approval: "To approve", needs_edit: "Needs an edit", approved: "In sequence", nurture: "Nurture", disqualified: "Disqualified", queued: "No owner yet", closed: "Stopped" };
 const KIND = { answer: "Question or yes", later: "Later", away: "Away", wrong_person: "Wrong person", declined: "No", opt_out: "Opt out" };
 const dom = mail => mail.split("@")[1], FACT = { name: "Company", industry: "Industry", employees: "Employees", country: "Country", tech: "Tools" };
-const leadStatus = l => { const q = seqOf(l.id); return l._status !== "approved" ? STATUS[l._status] : q?.state === "active" ? "In sequence" : q ? cap(q.state.replace("stopped: ", "")) : "Approved"; };
+const leadStatus = l => { const q = seqOf(l.id); return !["approved", "closed"].includes(l._status) ? STATUS[l._status] : q?.state === "active" ? "In sequence" : q ? cap(q.state.replace("stopped: ", "")) : "Approved"; };
 
 function items() {
   const out = [];
@@ -44,7 +45,10 @@ const left = x => x.left < 0 ? (x.left > -120 ? `${-x.left} min late` : `since $
 // ---------- actions ----------
 const log = (action, target, detail = {}) => S.audit.unshift({ seq: (S.audit[0]?.seq || 0) + 1, at: now() / 1000, actor: me, role: role(), action, target, detail });
 const set = (row, status, more = {}) => Object.assign(row, more, { _status: status, version: row.version + 1 });
-const halt = (q, why) => { for (const s of q.steps) if (["scheduled", "queued"].includes(s.state)) s.state = "cancelled"; set(q, "stopped", { state: "stopped: " + why }); };
+const halt = (q, why, by = "") => {              // by: the reply that asked for it; a draft nobody can approve any more leaves the desk
+  for (const s of q.steps) if (["scheduled", "queued"].includes(s.state)) s.state = "cancelled";
+  set(q, "stopped", { state: "stopped: " + why, by_reply: by }); if (OPEN.includes(lead(q.lead)._status)) set(lead(q.lead), "closed");
+};
 const liveSeq = id => { const q = seqOf(id); return q && LIVESEQ.includes(q._status) ? q : null; };
 
 function reopen(q, from) {                         // active again, the gaps between the waiting emails kept
@@ -54,7 +58,7 @@ function reopen(q, from) {                         // active again, the gaps bet
     const start = addDays(from || Rules.iso(now() / 864e5 + 1), 0);
     for (const s of wait) at(s, addDays(start, gap[s.n - 1] - gap[wait[0].n - 1]), lead(q.lead).lead.country);
   }
-  set(q, "active", { state: "active" });
+  set(q, "active", { state: "active", by_reply: "" });
 }
 function at(s, iso, country) {
   const tz = S.rules.tz[country] || "UTC", w = ms(iso + "T09:30") / MIN, t = w - Rules.offset(tz, w);
@@ -67,15 +71,15 @@ function later(id) {                               // the days of the follow-ups
 function settle(r, kind, until) {
   const q = liveSeq(r.lead); let status = "done";
   Object.assign(r, { kind, sure: true, until: until || null, wake_on: null, sla: null });
-  if (kind === "answer") { if (q) halt(q, "replied"); r.effect = "Sequence stopped"; status = "open"; r.sla = { minutes: 30, due: stamp(now() + 30 * MIN) }; }
+  if (kind === "answer") { if (q) halt(q, "replied", r.id); r.effect = "Sequence stopped"; status = "open"; r.sla = { minutes: 30, due: stamp(now() + 30 * MIN) }; }
   else if (kind === "opt_out") { local.suppress(r.email, "asked not to be contacted", r.id); r.effect = "Added to do not contact"; }
-  else if (kind === "away") { r.effect = "Nothing was scheduled"; if (q) { reopen(q, addDays(until, 1)); const n = q.steps.find(s => s.state === "scheduled"); if (n) r.effect = "Next email moved to " + n.local.slice(0, 10); } }
-  else if (kind === "later") { if (q) halt(q, "asked for later"); r.wake_on = until; r.effect = "Back on the desk on " + until; status = "waiting"; }
-  else if (kind === "wrong_person") { if (q) halt(q, "wrong person"); r.effect = "Sequence stopped"; status = r.referral ? "open" : "done"; if (r.referral) r.sla = { minutes: 30, due: stamp(now() + 30 * MIN) }; }
-  else { if (q) halt(q, "declined"); r.effect = "Sequence stopped"; }
+  else if (kind === "away") { r.effect = "Nothing was scheduled"; if (q?._status === "paused" && ![undefined, "", r.id].includes(q.by_reply)) r.effect = "Sequence waits"; else if (q && q._status !== "awaiting approval") { reopen(q, addDays(until, 1)); const n = q.steps.find(s => s.state === "scheduled"); if (n) r.effect = "Next email moved to " + n.local.slice(0, 10); } }
+  else if (kind === "later") { if (q) halt(q, "asked for later", r.id); r.wake_on = until; r.effect = "Back on the desk on " + until; status = "waiting"; }
+  else if (kind === "wrong_person") { if (q) halt(q, "wrong person", r.id); r.effect = "Sequence stopped"; status = r.referral ? "open" : "done"; if (r.referral) r.sla = { minutes: 30, due: stamp(now() + 30 * MIN) }; }
+  else { if (q) halt(q, "declined", r.id); r.effect = "Sequence stopped"; }
   set(r, status); recheck();
 }
-function quiet(r) { const q = liveSeq(r.lead); if (q && !r.sure) { halt(q, "replied"); r.effect = "Sequence stopped"; } }
+function quiet(r) { const q = liveSeq(r.lead); if (q && !r.sure) { halt(q, "replied", r.id); r.effect = "Sequence stopped"; } }
 function recheck() {                               // what the send check says changes with replies and consent
   for (const [id, c] of Object.entries(S.desk)) {
     const l = lead(id); if (!c.gate || !l) continue;
@@ -92,8 +96,9 @@ function recheck() {                               // what the send check says c
 function give(l, to, why) {
   const old = l.route.owner, q = seqOf(l.id), names = [S.team.plan.reps[old]?.name, S.team.plan.reps[to].name];
   l.route = { owner: to, owner_name: names[1], reason: why + (names[0] ? ` from ${names[0]}` : ""), considered: [] };
-  if (q) { q.owner = to; for (const s of q.steps) if (s.state !== "sent" && names[0]) s.body = s.body.replaceAll(names[0], names[1]); }
-  delete ui.text[l.id]; for (const r of S.replies) if (r.lead === l.id && r._status === "open") { r.owner = to; delete ui.text[r.id]; }
+  const sign = steps => { for (const s of steps || []) if (s.state !== "sent" && names[0]) s.body = s.body.replaceAll(names[0], names[1]); };
+  if (q) { q.owner = to; sign(q.steps); }
+  delete ui.text[l.id]; for (const r of S.replies) if (r.lead === l.id) { sign(r.before?.steps); if (["open", "waiting"].includes(r._status)) { r.owner = to; delete ui.text[r.id]; } }
   l.version++;
 }
 const openLoad = () => { const n = {}; for (const l of S.leads) if (OPEN.includes(l._status) && l.route.owner) n[l.route.owner] = (n[l.route.owner] || 0) + 1; return n; };
@@ -112,9 +117,9 @@ const local = {
     if (held) q.steps[0].held = { rule: g.rule, why: g.why };
     if (held || soon) { const t = held ? g.until : stamp(now() + MIN) + "Z", tz = S.rules.tz[l.lead.country] || "UTC"; q.steps[0].send_at = t; q.steps[0].local = stamp(ms(t) + Rules.offset(tz, ms(t) / MIN) * MIN).replace("T", " "); }
     q.steps.slice(1).forEach((s, i) => at(s, days[i], l.lead.country));
-    set(q, "active", { state: "active", approved_by: me }); set(l, "approved", { responded_at: stamp() }); log("sequence.approved", "seq:" + id);
+    set(q, "active", { state: "active", approved_by: me }); set(l, "approved", l.responded_at ? {} : { responded_at: stamp(), response_minutes: Rules.deskMinutes(Math.floor(ms(l.received_at) / MIN), Math.floor(now() / MIN), S.rules.tz[l.lead.country] || "UTC") }); log("sequence.approved", "seq:" + id);
   },
-  stop(id) { halt(seqOf(id), "stopped by hand"); if (OPEN.includes(lead(id)._status)) set(lead(id), "approved"); log("sequence.stopped", "seq:" + id, { why: "stopped by hand" }); },
+  stop(id) { halt(seqOf(id), "stopped by hand"); log("sequence.stopped", "seq:" + id, { why: "stopped by hand" }); },
   reassign(id, to) { const l = lead(id), old = l.route.owner; give(l, to, `reassigned by ${user(me)}`); log("lead.reassigned", "lead:" + id, { from: old, to }); },
   consent(id, how) { lead(id).consent = { how, at: stamp(), by: me }; recheck(); const q = seqOf(id); if (q?.state === "paused: no opt-in on record") reopen(q); log("consent.recorded", "lead:" + id, { how }); },
   suppress(value, reason, source) {
@@ -122,7 +127,7 @@ const local = {
     if (!/^([^@\s]+@)?[^@\s]+\.[^@\s]+$/.test(value)) throw Error("Give an email address or a company domain.");
     const id = (value.includes("@") ? "email:" : "domain:") + value, old = S.suppressions.find(s => s.id === id), row = { id, value, reason, by: source ? "system" : me, source: source || "", at: stamp(), _status: "active", version: 1 };
     old ? Object.assign(old, row) : S.suppressions.unshift(row);
-    for (const q of S.sequences) if (LIVESEQ.includes(q._status) && [q.email, dom(q.email)].includes(value)) { halt(q, source ? "unsubscribed" : "do not contact"); const l = lead(q.lead); if (OPEN.includes(l._status)) set(l, "approved"); }
+    for (const q of S.sequences) if (LIVESEQ.includes(q._status) && [q.email, dom(q.email)].includes(value)) halt(q, source ? "unsubscribed" : "do not contact", source);
     recheck(); log("suppression.added", id, { reason });
   },
   lift(id, note) { set(S.suppressions.find(s => s.id === id), "lifted", { lifted_by: me, note }); recheck(); log("suppression.lifted", id, { note }); },
@@ -132,7 +137,8 @@ const local = {
     const r = rep(id), q = seqOf(r.lead), s = S.suppressions.find(s => s.source === id && s._status === "active");
     if (r.kind === "opt_out" && r.sure && !can("suppress.lift")) throw Error("Only a sales manager or RevOps can overrule an opt-out.");
     if (s) set(s, "lifted", { lifted_by: me, note: "read again" });
-    if (r.before && LIVESEQ.includes(r.before.status)) { q.steps = r.before.steps.map(b => { const n = q.steps.find(x => x.n === b.n); return ["sent", "failed"].includes(n.state) ? n : structuredClone(b); }); set(q, r.before.status, { state: r.before.state }); }
+    const ours = q && !(["stopped", "paused"].includes(q._status) && q.by_reply !== r.id) && q.state !== "completed";   // nobody else stopped it since
+    if (ours && r.before && LIVESEQ.includes(r.before.status)) { const l = lead(r.lead); if (l._status === "closed" && r.before.status === "awaiting approval") set(l, r.before.steps[0].problems.length ? "needs_edit" : "pending_approval"); q.steps = r.before.steps.map(b => { const n = q.steps.find(x => x.n === b.n); return ["sent", "failed"].includes(n.state) ? n : structuredClone(b); }); set(q, r.before.status, { state: r.before.state, by_reply: "" }); }
     const from = r.kind; settle(r, kind, until); log("reply.corrected", "reply:" + id, { from, to: kind });
   },
   refer(id, f) {
@@ -210,15 +216,19 @@ async function call(method, path, body, version) {
   const h = { "Content-Type": "application/json" };
   if (key) h["X-API-Key"] = key; else if (BOOT.demo_auth) h["X-User"] = me;
   if (version != null) h["If-Match"] = String(version);
-  const r = await fetch(path, { method, headers: h, body: body == null ? undefined : JSON.stringify(body) });
+  let r; try { r = await fetch(path, { method, headers: h, body: body == null ? undefined : JSON.stringify(body) }); } catch { throw Object.assign(Error(method === "GET" ? "Relay can't be reached." : "No answer from Relay. Check whether it went through before you try again."), { offline: true }); }
   if (r.status === 204) return null;
   const type = r.headers.get("content-type") || "", out = type.includes("json") ? await r.json() : await r.text();
   if (!r.ok) throw Object.assign(Error(typeof out.detail === "string" ? out.detail : "The request was refused."), { status: r.status });
   return out;
 }
-async function load() { S = await call("GET", "/api/state"); me = S.me; t0 = Date.now(); Rules.setHolidays(S.rules.holidays); }
+let asked = 0;
+async function load() {                            // an older answer that arrives late never replaces a newer one
+  const n = ++asked, s = await call("GET", "/api/state"); if (n !== asked) return;
+  S = s; me = S.me; t0 = Date.now(); down = false; Rules.setHolidays(S.rules.holidays);
+}
 
-async function act(name, args, said) {
+async function act(name, args, said, undone) {
   if (busy) return false;
   const before = LIVE ? null : structuredClone(S), was = name === "reassign" ? lead(args[0]).route.owner : null, at0 = LIVE ? 0 : now();
   busy = true;
@@ -226,7 +236,7 @@ async function act(name, args, said) {
     const out = await (LIVE ? remote : local)[name](...args);
     if (LIVE) await load();
     const undo = LIVE ? undoRemote[name] && (async () => { await undoRemote[name](...args, was); await load(); }) : async () => { const t = now(); S = before; S.now = stamp(t); t0 = Date.now(); };
-    toast(typeof said === "function" ? said(out) : said, undo);
+    toast(typeof said === "function" ? said(out) : said, undo && (async () => { await undo(); undone?.(); })); fresh = true;
     return true;
   } catch (e) {
     if (!LIVE) { S = before; S.now = stamp(at0); t0 = Date.now(); }
@@ -268,8 +278,19 @@ function frame() {
   <div class="side-foot"><nav class="nav" aria-label="Admin"><a href="#admin"${r.v === "admin" ? ' aria-current="page"' : ""}><span class="ico">${ic("settings")}</span>Admin</a></nav>${card}<div class="foot-row">${LIVE && !BOOT.demo_auth ? btn("Sign out", "out", "", "sm out", "", "log-out") : `<details class="pop" name="pop"><summary>${ic("info")}Demo data</summary><div>People, companies, replies and drafts are made up. The drafts are sample text. <a href="https://github.com/sibrahimpa1/lead-engine">Source</a></div></details>`}
   <span class="grow"></span><details class="pop keys" name="pop"><summary>${ic("keyboard")}<span class="sr">Keys</span></summary><div><dl><dt>Next, previous</dt><dd><kbd>J</kbd> <kbd>K</kbd></dd><dt>Send</dt><dd><kbd>⌘</kbd> or <kbd>Ctrl</kbd> <kbd>↵</kbd></dd><dt>Switch view</dt><dd><kbd>1</kbd> to <kbd>7</kbd></dd></dl></div></details></div></div>`;
 }
+const keepText = () => { if (LIVE && S) sessionStorage.setItem("relay-text", JSON.stringify(ui.text)); };   // a reload keeps what was typed
+let at_ = "", fresh = false;                      // where the page was drawn last; fresh: an action went through, so its form starts empty
+const typed = () => $$("#main form[data-send] [name]").map(e => [e.form.dataset.send + "|" + e.form.dataset.a + "|" + e.name, e]);
 function draw() {
+  const same = at_ === location.hash, open = same ? $$("#main details[data-keep][open]").map(d => d.dataset.keep) : [], kept = same && !fresh ? typed().filter(([, e]) => e.value !== e.defaultValue).map(([k, e]) => [k, e.value]) : [];
+  paint(); at_ = location.hash; fresh = false;
+  for (const d of $$("#main details[data-keep]")) if (open.includes(d.dataset.keep)) d.open = true;
+  for (const [k, e] of typed()) { const v = kept.find(x => x[0] === k); if (v) e.value = v[1]; }
+  keepText();
+}
+function paint() {
   $("#side").hidden = LIVE && !S; $("#tip").textContent = "";
+  if (LIVE && !S && down) { $("#top").innerHTML = ""; $("#main").innerHTML = `<section class="card gate">${empty("plug", "Relay can't be reached", btn("Try again", "again"))}</section>`; return; }
   if (LIVE && !S) { $("#top").innerHTML = ""; $("#main").innerHTML = `<form class="card gate stack" data-send="signin"><span class="mark">${ic("route")}</span><h1>Relay</h1><label class="field"><span>API key</span><input name="key" type="password" autocomplete="off" required></label><button class="btn go">Sign in</button></form>`; return; }
   const r = route(), f = document.activeElement, id = f?.id, a = f?.dataset?.a, on = f?.dataset?.on || f?.dataset?.do, sel = f?.selectionStart, scroll = $(".queue>div:last-child")?.scrollTop;
   if (r.v === "desk" && r.id) ui.sel = r.id;
@@ -286,11 +307,12 @@ const open_ = v => { ui.sel = v; location.hash === "#desk/" + v ? draw() : locat
 function step(n) { const l = items(), i = l.findIndex(x => x.id === ui.sel); if (l.length) { open_(l[(i + n + l.length) % l.length].id); $(".pick[aria-current]")?.scrollIntoView({ block: "nearest", inline: "nearest" }); } }
 async function done(id, name, args, said) {        // act, then show the next one waiting
   const l = items(), i = l.findIndex(x => x.id === id), next = (l[i + 1] || l[i - 1])?.id;
-  if (await act(name, args, said) && route().v === "desk") { delete ui.text[id]; if (!items().some(x => x.id === id)) { ui.sel = next || null; history_replace("#desk" + (next ? "/" + next : "")); draw(); } }
+  const text = ui.text[id], undone = () => { if (text) ui.text[id] = text; open_(id); };   // what was typed comes back with the undo
+  if (await act(name, args, said, undone) && route().v === "desk") { delete ui.text[id]; if (!items().some(x => x.id === id)) { ui.sel = next || null; history_replace("#desk" + (next ? "/" + next : "")); draw(); } }
 }
 const editPlan = fn => { const p = structuredClone(plan()); fn(p); ui.plan = JSON.stringify(p) === JSON.stringify(S.team.plan) ? null : p; draw(); };
 function csv(name, rows) {
-  const cell = v => { v = v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; };
+  const cell = v => { v = v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v); if (/^ *[=+\-@\t\r\n]/.test(v)) v = "'" + v; return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; };
   save(name, rows.map(r => r.map(cell).join(",")).join("\r\n"));
 }
 function save(name, text) { const u = URL.createObjectURL(new Blob([text], { type: "text/csv" })), a = document.createElement("a"); a.href = u; a.download = name + ".csv"; a.click(); setTimeout(() => URL.revokeObjectURL(u), 1000); }
@@ -313,6 +335,7 @@ const DO = {
   tip(i) { const o = tips(plan())[i]; editPlan(p => Object.assign(p, Rules.change(p, o))); }, discard() { ui.plan = null; draw(); },
   async publish() { if (await act("publish", [ui.plan], "Plan published")) { ui.plan = null; draw(); } },
   async version(v) { const p = S.team.versions.find(x => x.id === v).plan; if (await act("publish", [p], `Back to version ${v}`)) { ui.plan = null; draw(); } },
+  async again() { try { await load(); } catch (e) { down = !!e.offline; if (down) toast(e.message, null, true); } draw(); },
   cover: k => act("cover", [k], n => n ? `${n} handed over from ${first(k)}` : "Nobody has room"),
   take(a) { const i = a.lastIndexOf("|"), id = a.slice(0, i), t = a.slice(i + 1); return act("resolve", [[id], t], `${t === "relay" ? "Relay" : "HubSpot"} value kept`); },
   async takeall(t) { const ids = S.conflicts.filter(c => c._status === "open" && ui.rows.has(c.id)).map(c => c.id); if (await act("resolve", [ids, t], `${ids.length} settled`)) ui.rows.clear(); draw(); },
@@ -324,7 +347,7 @@ const DO = {
     if (what === "audit") csv(what, [["time", "actor", "action", "target", "detail"], ...S.audit.map(a => [unix(a.at), a.actor, a.action, a.target, a.detail])]);
     else csv(what, [["id", "name", "email", "company", "country", "score", "status", "owner", "received"], ...S.leads.map(l => [l.id, full(l), l.lead.email, l.lead.company, l.lead.country, l.score.score, leadStatus(l), l.route.owner, l.received_at])]);
   },
-  out() { sessionStorage.removeItem("relay-key"); key = ""; S = null; draw(); },
+  out() { sessionStorage.removeItem("relay-key"); sessionStorage.removeItem("relay-text"); ui.text = {}; key = ""; S = null; draw(); },
 };
 const ON = {
   me(e) { me = e.value; ui.plan = null; ui.show = {}; ui.text = {}; if (LIVE) return load().then(draw); draw(); }, reassign(e, id) { if (e.value) DO.reassign(id + "|" + e.value); },
@@ -351,7 +374,7 @@ document.addEventListener("submit", e => { const f = SEND[e.target.dataset.send]
 document.addEventListener("input", e => {
   const k = e.target.dataset.in; if (!k) return;
   if (k === "q") { ui.leads.q = e.target.value; ui.leads.show = 0; return draw(); }
-  const x = items().find(x => x.id === ui.sel); ui.text[x.id] = { ...textOf(x), [k]: e.target.value }; $("#verdict").innerHTML = verdict(x);
+  const x = items().find(x => x.id === ui.sel); ui.text[x.id] = { ...textOf(x), [k]: e.target.value }; keepText(); $("#verdict").innerHTML = verdict(x);
 });
 document.addEventListener("keydown", e => {
   if (!S) return;
@@ -370,9 +393,9 @@ function tick() {                                  // the clock moves; approved 
   if (!LIVE) for (const q of S.sequences) if (q.state === "active") for (const s of q.steps) if (s.state === "scheduled" && ms(s.send_at) <= now()) { s.state = "sent"; S.sent++; }
   if (!document.hidden && !$("details.pop[open]") && !document.activeElement?.closest?.("form,select,input[type=number]")) draw();
 }
-async function poll() { if (S && !busy && !document.hidden) { try { await load(); tick(); } catch (e) { if (e.status === 401) { S = null; draw(); } } } }
+async function poll() { if (!S && down) return DO.again(); if (S && !busy && !document.hidden) { try { await load(); tick(); } catch (e) { if (e.status === 401) { S = null; draw(); } } } }
 (async () => {
-  if (LIVE) { key = sessionStorage.getItem("relay-key") || ""; if (key || BOOT.demo_auth) try { await load(); } catch { S = null; } setInterval(poll, 20000); }
+  if (LIVE) { key = sessionStorage.getItem("relay-key") || ""; if (key || BOOT.demo_auth) try { await load(); ui.text = JSON.parse(sessionStorage.getItem("relay-text") || "{}"); } catch (e) { S = null; down = !!e.offline; } setInterval(poll, 20000); }
   else Rules.setHolidays(S.rules.holidays);
   draw(); setInterval(tick, 30000);
 })();

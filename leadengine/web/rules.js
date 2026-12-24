@@ -120,7 +120,7 @@ const Rules = (() => {
       if (on !== null) { busy[rep] = 1; push(on, "start", rep); }
     }
     function place(i, t) {
-      const [at, terr, hot, , account] = arrivals[i], d = due(at, targets[hot ? 0 : 1], CLOCK[terr]);
+      const [at, terr, hot, , account] = arrivals[i], d = due(at, targets[hot ? 0 : 1], CLOCK[terr] || "UTC");
       const rep = assign({ terr, hot, due: Math.max(d, t), account }, plan, load, given, t).owner;
       if (rep === null) return false;
       load[rep]++; given[rep]++; queue[rep].push([hot ? 0 : 1, d, i]); wake(rep, t);
@@ -135,7 +135,7 @@ const Rules = (() => {
       else {
         const [rep, i] = what;
         busy[rep] = 0; load[rep]--;
-        done.push([i, rep, deskMinutes(arrivals[i][0], t, CLOCK[arrivals[i][1]])]);
+        done.push([i, rep, deskMinutes(arrivals[i][0], t, CLOCK[arrivals[i][1]] || "UTC")]);
         waiting = waiting.filter(w => !place(w, t));
         wake(rep, t);
       }
@@ -164,6 +164,6 @@ const Rules = (() => {
     const seen = new Set();
     return out.filter(o => { const k = o.kind + (o.rep || o.rule); return !seen.has(k) && seen.add(k); }).slice(0, top);
   }
-  return { check, numbers, fold, company, assign, simulate, options, change, shift, nextOn, dayOf, isAway, iso, offset, setHolidays: h => { HOLIDAYS = new Set(h); spans.clear(); } };
+  return { check, numbers, fold, company, deskMinutes, assign, simulate, options, change, shift, nextOn, dayOf, isAway, iso, offset, setHolidays: h => { HOLIDAYS = new Set(h); spans.clear(); } };
 })();
 if (typeof module !== "undefined") module.exports = Rules;

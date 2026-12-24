@@ -16,6 +16,7 @@ from .platform.jobs import Permanent
 from .platform.store import Conflict, atomic, bare
 from .replies import KINDS, classify
 
+OPEN_STATES = ("pending_approval", "needs_edit")
 LIVE = ("active", "awaiting approval", "paused")
 UNDO_SECONDS = 60
 
@@ -54,7 +55,7 @@ class DeskMixin:
         old = self.s.get("suppressions", key)
         if old is None or old["_status"] != "active":
             self.s.put("suppressions", key, {"id": key, "value": value, "reason": str(reason)[:200], "by": by, "source": source, "at": self._now_iso()}, status="active")
-        self._stop_all(value, "unsubscribed" if source else "do not contact", by)
+        self._stop_all(value, "unsubscribed" if source else "do not contact", by, source)
         return key
 
     @atomic
@@ -81,25 +82,34 @@ class DeskMixin:
         self.s.put("suppressions", key, {**bare(r), "lifted_by": who, "note": note[:200]}, status="lifted")
         self.audit.record(who, "suppression.lifted", key, {"note": note[:200]}, role=role)
 
-    def _stop_all(self, value, why, who):
+    def _stop_all(self, value, why, who, source=""):
         """Stop every live sequence to an address, or to everyone at a domain."""
         n = 0
         for row in self.s.list("sequences"):
             if row["_status"] in LIVE and (row["email"] == value or N.domain(row["email"]) == value):
-                self._halt(row, why)
+                self._halt(row, why, source)
                 self.audit.record(who, "sequence.stopped", f"seq:{row['lead']}", {"why": why, "lead": row["email"]}, role="system" if who == "system" else None)
-                self.emit("sequence.stopped", {"lead": row["lead"], "event": why, "email": row["email"]}, key=row["lead"])
+                self._tell_stopped(row, why)
                 n += 1
         return n
 
-    def _halt(self, row, why):
+    def _halt(self, row, why, by=""):
+        """by: the reply that asked for it, so that only correcting that reply can start the emails again."""
         seq = bare(row)
         for st in seq["steps"]:
             if st["state"] in ("scheduled", "queued"):
                 st["state"] = "cancelled"
-        seq.update(state=f"stopped: {why}", stopped_at=self.stamp())
+        seq.update(state=f"stopped: {why}", stopped_at=self.stamp(), by_reply=by)
         self.s.put("sequences", seq["lead"], seq, status="stopped")
+        lead = self.s.get("leads", seq["lead"])
+        if lead and lead["_status"] in OPEN_STATES:      # its draft can't be approved any more, so it is nobody's work
+            self.s.put("leads", seq["lead"], {**bare(lead), "status": "closed"}, status="closed")
         return seq
+
+    def _tell_stopped(self, seq, why):
+        """One event per stop: a sequence that was started again can stop a second time."""
+        n = self.s.get("sequences", seq["lead"])["_version"]
+        self.emit("sequence.stopped", {"lead": seq["lead"], "event": why, "email": seq["email"]}, key=f"{seq['lead']}:{n}")
 
     # ---------- consent ----------
     @atomic
@@ -140,6 +150,7 @@ class DeskMixin:
             start = first or (today if (local.hour, local.minute) < (9, 30) else today + timedelta(days=1))
             Q.reschedule(seq, start, lead["country"], int(self.s.setting("daily_cap")), others)
         seq["state"] = "active"
+        seq.pop("by_reply", None)
         self.s.put("sequences", seq["lead"], seq, status="active")
         return seq
 
@@ -211,9 +222,9 @@ class DeskMixin:
         if kind is None or kind == "answer":
             status = "open"
             if live and kind:
-                self._halt(row, "replied")
+                self._halt(row, "replied", r["id"])
             elif live:
-                self.s.put("sequences", r["lead"], {**bare(row), "state": "paused: a reply needs reading"}, status="paused")
+                self.s.put("sequences", r["lead"], {**bare(row), "state": "paused: a reply needs reading", "by_reply": r["id"]}, status="paused")
             r["effect"] = "Sequence stopped" if kind else "Sequence waits"
         elif kind == "opt_out":
             self._suppress(r["email"], "asked not to be contacted", "system", source=r["id"])
@@ -224,22 +235,24 @@ class DeskMixin:
             until = until or Q.business_days(self._today(lead["country"]), 5).isoformat()
             back = date.fromisoformat(until)
             r.update(until=until, effect="Nothing was scheduled")
-            if live and row["_status"] != "awaiting approval":
+            if live and row["_status"] == "paused" and row.get("by_reply") not in (None, "", r["id"]):
+                r["effect"] = "Sequence waits"               # another reply is still unread
+            elif live and row["_status"] != "awaiting approval":
                 seq = self._resume({**bare(row), "note": f"away until {until}"}, first=Q.business_days(back, 1))
                 nxt = next((s for s in seq["steps"] if s["state"] == "scheduled"), None)
                 r["effect"] = f"Next email moved to {nxt['local'][:10]}" if nxt else "No email was left to send"
         elif kind == "later":
             if live:
-                self._halt(row, "asked for later")
+                self._halt(row, "asked for later", r["id"])
             r.update(wake_on=until, effect=f"Back on the desk on {until}")
             status = "waiting"
         elif kind == "wrong_person":
             if live:
-                self._halt(row, "wrong person")
+                self._halt(row, "wrong person", r["id"])
             r["effect"], status = "Sequence stopped", "open" if r.get("referral") else "done"
         elif kind == "declined":
             if live:
-                self._halt(row, "declined")
+                self._halt(row, "declined", r["id"])
             r["effect"] = "Sequence stopped"
         if status == "open":
             minutes = int(self.s.setting("sla_reply_minutes"))
@@ -293,22 +306,30 @@ class DeskMixin:
 
     def _restore(self, r, paused=False):
         """The sequence as it was before this reply, without un-sending anything."""
+        cur = self.s.get("sequences", r["lead"])
+        if cur and (cur["_status"] in ("stopped", "paused") and cur.get("by_reply") != r["id"] or cur["state"] == "completed"):
+            return                                       # someone or something else stopped it since
         if r["before"] and r["before"]["status"] in LIVE:
             now, seq = {s["n"]: s for s in self.s.get("sequences", r["lead"])["steps"]}, bare(self.s.get("sequences", r["lead"]))
             seq.pop("note", None)
+            seq.pop("by_reply", None)
             seq["steps"] = [now[s["n"]] if now[s["n"]]["state"] in ("sent", "failed") else dict(s) for s in r["before"]["steps"]]
             if paused:
-                self.s.put("sequences", r["lead"], {**seq, "state": "paused: a reply needs reading"}, status="paused")
+                self.s.put("sequences", r["lead"], {**seq, "state": "paused: a reply needs reading", "by_reply": r["id"]}, status="paused")
             elif r["before"]["status"] == "active":
                 self._resume(seq)
             else:
                 self.s.put("sequences", r["lead"], {**seq, "state": r["before"]["state"]}, status=r["before"]["status"])
+            lead = self.s.get("leads", r["lead"])
+            if lead["_status"] == "closed" and r["before"]["status"] == "awaiting approval" and not paused:
+                status = "needs_edit" if seq["steps"][0]["problems"] else "pending_approval"
+                self.s.put("leads", r["lead"], {**bare(lead), "status": status}, status=status)
 
     def _quiet(self, row):
         """A person dealt with an unclear reply: the automatic emails end there."""
         seq = self.s.get("sequences", row["lead"])
         if not row["sure"] and seq and seq["_status"] in LIVE:
-            self._halt(seq, "replied")
+            self._halt(seq, "replied", row["id"])
 
     def slots(self, rep, country, n=3):
         """Meeting times inside both working days, one per half day, none already offered or booked by this rep."""
@@ -406,6 +427,9 @@ class DeskMixin:
         """People who asked for later come back to the desk on the day they named."""
         out = []
         for row in self.s.list("replies", status="waiting"):
+            if self.suppressed(row["email"]):
+                self.s.put("replies", row["id"], {**bare(row), "effect": "On the do-not-contact list"}, status="done")
+                continue
             country = self.s.get("leads", row["lead"])["lead"]["country"]
             if date.fromisoformat(row["wake_on"]) <= self._today(country):
                 due = SP.due(self._now().replace(tzinfo=None), int(self.s.setting("sla_minutes")), country).strftime("%Y-%m-%dT%H:%M")

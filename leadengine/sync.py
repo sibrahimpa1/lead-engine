@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 
+from . import normalize as N
 from .platform.store import Conflict, atomic, bare
 
 FIELDS = {"jobtitle": "Job title", "company": "Company", "phone": "Phone", "country": "Country", "owner": "Owner",
@@ -45,7 +46,7 @@ class SyncMixin:
         return out
 
     def _theirs(self, contact):
-        return {f: str(contact.get(f) or "") for f in FIELDS}
+        return {f: N.country(str(contact.get(f) or "")) if f == "country" else str(contact.get(f) or "") for f in FIELDS}
 
     def _agree(self, email):
         """Right after we wrote a contact: what HubSpot holds now is what both sides know."""
@@ -105,7 +106,7 @@ class SyncMixin:
         rec, email = bare(row), row["lead"]["email"]
         contact = self.crm.contacts.get(email)
         base = self.s.get("sync_base", email) or {}
-        was = {"relay": self._ours(rec, base)[f], "hubspot": str(contact.get(f) or ""), "base": base.get(f, "")}
+        was = {"relay": self._ours(rec, base)[f], "hubspot": self._theirs(contact)[f], "base": base.get(f, "")}
         if was["hubspot"] != value:
             self.crm.contacts[email] = {**contact, f: value, "changed_by": "Relay"}
             self.jobs.enqueue("crm.push", {"email": email, "field": f, "value": value}, max_attempts=int(self.s.setting("max_attempts")))
@@ -134,7 +135,7 @@ class SyncMixin:
         role = self._role(who)
         if not self.roles.can(who, "crm.resolve"):
             self._deny(who, "crm.resolve", "conflicts", f"{role} cannot settle CRM conflicts")
-        if take not in ("relay", "hubspot", "value") or not isinstance(ids, list) or not 1 <= len(ids) <= 500:
+        if take not in ("relay", "hubspot", "value") or not isinstance(ids, list) or not 1 <= len(ids) <= 500 or not all(isinstance(i, str) for i in ids):
             raise ValueError("take relay, hubspot or value, for 1 to 500 conflicts")
         if take == "value" and (not isinstance(value, str) or not value.strip() or len(value) > 120):
             raise ValueError("a value of up to 120 characters is needed")
@@ -148,7 +149,11 @@ class SyncMixin:
             v = value.strip() if take == "value" else c[take]
             if c["field"] == "owner" and v not in self.team["reps"]:
                 raise ValueError(f"{v} is not on the team")
-            now = str(self.crm.contacts[self.s.get("leads", c["lead"])["lead"]["email"]].get(c["field"]) or "")
+            if c["field"] == "country":
+                v = N.country(v)
+                if len(v) != 2 or not v.isalpha():
+                    raise ValueError(f"{v} is not a country we know: use its two-letter code")
+            now = self._theirs(self.crm.contacts[self.s.get("leads", c["lead"])["lead"]["email"]])[c["field"]]
             if now != c["hubspot"]:
                 raise Conflict(f"{c['name']}, {FIELDS[c['field']].lower()}: HubSpot changed again, sync first")
             self._apply(c["lead"], c["field"], v, who, "settled")
@@ -171,7 +176,7 @@ class SyncMixin:
         row = self.s.get("leads", e["lead"])
         email, f = row["lead"]["email"], e["field"]
         contact, base = self.crm.contacts[email], self.s.get("sync_base", email)
-        if self._ours(row, base)[f] != e["value"] or str(contact.get(f) or "") != e["value"]:
+        if self._ours(row, base)[f] != e["value"] or self._theirs(contact)[f] != e["value"]:
             raise Conflict("the field changed again since; undo would overwrite that")
         self._apply(e["lead"], f, e["was"]["relay"], who, "undo", log=False)
         if e["was"]["hubspot"] != e["was"]["relay"]:
