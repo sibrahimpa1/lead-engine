@@ -286,17 +286,29 @@ class DeskMixin:
         sup = self.s.get("suppressions", key)
         if sup and sup["_status"] == "active" and sup.get("source") == rid:
             self.s.put("suppressions", key, {**bare(sup), "lifted_by": who, "note": f"reply {rid} read again"}, status="lifted")
+        self._restore(r)
+        out = self._settle(r, kind, until, who)
+        self.audit.record(who, "reply.corrected", f"reply:{rid}", {"from": row["kind"], "to": kind}, role=self._role(who))
+        return out
+
+    def _restore(self, r, paused=False):
+        """The sequence as it was before this reply, without un-sending anything."""
         if r["before"] and r["before"]["status"] in LIVE:
             now, seq = {s["n"]: s for s in self.s.get("sequences", r["lead"])["steps"]}, bare(self.s.get("sequences", r["lead"]))
             seq.pop("note", None)
             seq["steps"] = [now[s["n"]] if now[s["n"]]["state"] in ("sent", "failed") else dict(s) for s in r["before"]["steps"]]
-            if r["before"]["status"] == "active":
+            if paused:
+                self.s.put("sequences", r["lead"], {**seq, "state": "paused: a reply needs reading"}, status="paused")
+            elif r["before"]["status"] == "active":
                 self._resume(seq)
             else:
                 self.s.put("sequences", r["lead"], {**seq, "state": r["before"]["state"]}, status=r["before"]["status"])
-        out = self._settle(r, kind, until, who)
-        self.audit.record(who, "reply.corrected", f"reply:{rid}", {"from": row["kind"], "to": kind}, role=self._role(who))
-        return out
+
+    def _quiet(self, row):
+        """A person dealt with an unclear reply: the automatic emails end there."""
+        seq = self.s.get("sequences", row["lead"])
+        if not row["sure"] and seq and seq["_status"] in LIVE:
+            self._halt(seq, "replied")
 
     def slots(self, rep, country, n=3):
         """Meeting times inside both working days, one per half day, none already offered or booked by this rep."""
@@ -336,6 +348,7 @@ class DeskMixin:
             raise ValueError(f"{sup['value']} is on the do-not-contact list: {sup['reason']}")
         n = row.get("tries", 0) + 1
         job = self.jobs.enqueue("reply.send", {"reply": rid}, key=f"reply:{rid}:{n}", delay=UNDO_SECONDS)
+        self._quiet(row)
         rec = {**bare(row), "tries": n, "answer": {"subject": subject, "body": body, "by": who, "at": self._now_iso(), "job": job["id"], "slots": offered}}
         self.s.put("replies", rid, rec, status="answered", expect_version=expect_version)
         self.audit.record(who, "reply.answered", f"reply:{rid}", {"to": row["email"]}, role=self._role(who))
@@ -349,12 +362,15 @@ class DeskMixin:
         a = rec.pop("answer", None)
         if a and self.s.x("UPDATE jobs SET status='dropped', finished_at=? WHERE id=? AND status='queued'", (self.s.clock(), a["job"])).rowcount != 1:
             raise ValueError("the email has left already")
+        if not rec["sure"]:
+            self._restore(rec, paused=True)
         self.s.put("replies", rid, rec, status="open")
         self.audit.record(who, "reply.taken_back", f"reply:{rid}", {}, role=self._role(who))
 
     @atomic
     def dismiss(self, who, rid, note):
         row = self._open_reply(who, rid)
+        self._quiet(row)
         self.s.put("replies", rid, {**bare(row), "note": str(note or "no answer needed")[:200]}, status="dismissed")
         self.audit.record(who, "reply.dismissed", f"reply:{rid}", {"note": str(note)[:200]}, role=self._role(who))
 
@@ -369,7 +385,8 @@ class DeskMixin:
         lead = clean_form({**{k: form.get(k) for k in ("first_name", "last_name", "email", "title")}, "company": old["company"], "country": old["country"],
                            "page": old["page"], "source": "referral", "message": f"Referred by {row['name']}"})
         made = self._intake({"form": lead, "submission": f"referral {rid}", "by": who})
-        self.s.put("replies", rid, {**bare(row), "note": f"{lead['first_name']} {lead['last_name']} added as {made.get('lead') or made.get('merged_into')}"}, status="done")
+        known = "is a lead already" if made.get("merged_into") else f"added as {made.get('lead')}"
+        self.s.put("replies", rid, {**bare(row), "effect": f"{lead['first_name']} {lead['last_name']} {known}"}, status="done")
         self.audit.record(who, "reply.referred", f"reply:{rid}", made, role=self._role(who))
         return made
 

@@ -28,6 +28,9 @@ class Week:
         self.clock = [MONDAY]
         self.svc = Service(Store(path, clock=lambda: self.clock[0]), bounce={"liam@fennick.example"})
 
+    def run_on(self):
+        self.clock = Running(self.clock[0])
+
     def go(self, seconds):
         self.clock[0] += seconds
 
@@ -79,13 +82,27 @@ def fix_and_approve(svc, lid, who=None):
     svc.approve(who or seq["owner"], lid)
 
 
+class Running:
+    """A clock that goes on from the end of the demo week."""
+
+    def __init__(self, at):
+        self.at, self.started = at, time.time()
+
+    def __getitem__(self, i):
+        return self.at + time.time() - self.started
+
+
 def demo_run(path=":memory:"):
+    return demo_week(path).svc
+
+
+def demo_week(path=":memory:"):
     logs.setup()
     w = Week(path)
     monday(w)
     thursday(w)
     friday(w)
-    return w.svc
+    return w
 
 
 def monday(w):

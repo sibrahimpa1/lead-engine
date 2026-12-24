@@ -87,6 +87,16 @@ def test_an_unsure_reply_waits_for_a_person_and_a_correction_takes_the_effect_ba
     assert not b.s.suppressed(FORM["email"])
 
 
+def test_settling_an_unclear_reply_ends_the_sequence_and_undo_brings_it_back():
+    b, lid = approved()
+    owner = b.seq(lid)["owner"]
+    rid = b.reply("Thanks, passed on.")
+    b.s.dismiss(owner, rid, "")
+    assert b.seq(lid)["state"] == "stopped: replied"
+    b.s.take_back(owner, rid)
+    assert b.seq(lid)["_status"] == "paused" and [s["state"] for s in b.seq(lid)["steps"]] == ["sent", "scheduled", "scheduled"]
+
+
 def test_wrong_person_offers_the_named_colleague():
     b, lid = approved()
     owner = b.seq(lid)["owner"]

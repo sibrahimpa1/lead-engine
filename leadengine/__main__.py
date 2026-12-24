@@ -2,6 +2,7 @@
 python -m leadengine run FILE.csv [--hubspot] [--claude]   one batch against a real CRM or real drafts
 python -m leadengine worker [--once]   background jobs: intake, speed-to-lead checks, Slack alerts,
                                        outgoing webhooks, sends, rescoring (--once for one tick, as in CI)
+python -m leadengine serve [--port N]   the page and the API on the demo week, on this computer only
 python -m leadengine key USER [LABEL]   make an API key on the server (the first one can't come from the API)
 python -m leadengine tuning   what last quarter's outcomes say about the ICP weights"""
 from __future__ import annotations
@@ -61,6 +62,36 @@ def worker(once: bool, every: float) -> int:
     return 0
 
 
+def serve(port: int) -> int:
+    """The demo week in memory, going on in real time from where it stopped. Anyone who can open the port can act as
+    any demo user, so it listens on this computer only."""
+    import threading
+    import time
+
+    import uvicorn
+
+    from .api import make_app
+    from .demo import demo_week
+    week = demo_week()
+    week.run_on()
+    svc = week.svc
+    svc.allow_user_header = True
+    svc.limits.per_minute = 600
+
+    def work():
+        while True:
+            try:
+                svc.schedule()
+                svc.dispatch()
+                svc.jobs.run_due()
+            except Exception:  # noqa: BLE001
+                logging.getLogger("worker").exception("tick failed")
+            time.sleep(5)
+    threading.Thread(target=work, daemon=True).start()
+    uvicorn.run(make_app(svc), host="127.0.0.1", port=port, log_level="warning")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="leadengine")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -74,6 +105,8 @@ def main(argv=None) -> int:
     w = sub.add_parser("worker")
     w.add_argument("--once", action="store_true")
     w.add_argument("--every", type=float, default=30.0)
+    sv = sub.add_parser("serve")
+    sv.add_argument("--port", type=int, default=8000)
     sub.add_parser("tuning")
     k = sub.add_parser("key")
     k.add_argument("user")
@@ -81,6 +114,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "worker":
         return worker(args.once, args.every)
+    if args.cmd == "serve":
+        return serve(args.port)
     if args.cmd == "key":
         import os
 
@@ -110,7 +145,7 @@ def main(argv=None) -> int:
         (out / "report.json").write_text(json.dumps(res, indent=1, ensure_ascii=False))
         if args.site:
             from .site import build
-            print("site:", build(res, Path(args.site)))
+            print("site:", build(Path(args.site)))
         return 0
     crm = HubSpotCRM() if args.hubspot else FakeCRM(seed=ROOT / "data" / "crm_seed.json", state=Path("out/crm_state.json"))
     drafter = None

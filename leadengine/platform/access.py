@@ -19,7 +19,7 @@ def _h(key):
 class ApiKeys:
     def __init__(self, store, roles, token=None):
         self.s, self.roles = store, roles
-        self.token = token or secrets.token_urlsafe  # the recorded demo passes a seeded one
+        self.token = token or secrets.token_urlsafe  # the demo passes a seeded one
 
     def create(self, user_id, label, created_by):
         self.roles.user(user_id)  # unknown users can't get keys

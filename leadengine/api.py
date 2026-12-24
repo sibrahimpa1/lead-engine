@@ -22,6 +22,7 @@ Start it with LEADS_SERVICE=1 uvicorn leadengine.api:app
     POST /api/team/{rep}/cover        hand a rep's open work to the others; POST /api/team/restore/{version}
     POST /api/sync                    two-way CRM sync; GET /api/conflicts, POST /api/conflicts/resolve,
                                       POST /api/sync/log/{id}/undo, PUT /api/sync/policy/{field}
+    GET  /                            the web page
     GET  /api/state                   everything the web page shows, for the caller's role
     GET  /api/icp/analysis            outcomes per scoring factor and proposed weights
     POST /api/icp/what-if             which leads in the queue would change tier
@@ -40,13 +41,14 @@ import time
 try:
     from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
     from fastapi.concurrency import run_in_threadpool
-    from fastapi.responses import JSONResponse, PlainTextResponse
+    from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 except ImportError:
     FastAPI = None
 
 from .platform.access import RateLimit
 from .platform.auth import Forbidden
 from .platform.store import Conflict
+from .site import page
 from .service import DEFAULT_SETTINGS, Service, bare
 
 
@@ -146,6 +148,11 @@ def make_app(svc=None):
 
     def read(who):
         guard(svc.roles.require, who, "read")
+
+    @app.get("/", include_in_schema=False)
+    def web():
+        html, csp = page(live={"demo_auth": bool(svc.allow_user_header)})
+        return HTMLResponse(html, headers={"Content-Security-Policy": csp + "; frame-ancestors 'none'"})
 
     @app.get("/api/health")
     def health():

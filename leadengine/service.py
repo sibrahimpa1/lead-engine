@@ -26,7 +26,7 @@ from . import tuning as T
 from .crm import StoreCRM
 from .desk import LIVE, UNDO_SECONDS, DeskMixin, text_hash
 from .dedupe import load_rows
-from .drafts import ReplayDrafter
+from .drafts import BANNED, MAX_WORDS, ReplayDrafter
 from .drafts import check as check_draft
 from .pipeline import ROOT, run
 from .platform.access import ApiKeys, RateLimit, WebhookLog, event_id, sign, verify
@@ -38,6 +38,7 @@ from .platform.jobs import Jobs, Permanent
 from .platform.store import Conflict, Store, atomic, bare
 from .qualify import load_icp, score
 from .sync import FIELDS, SyncMixin
+from .team import past_arrivals
 from .teamops import TeamMixin
 
 log = logging.getLogger("leads")
@@ -538,8 +539,10 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
         self.roles.require(who, "read")
         props = [p for p in self.icp_analysis()["proposals"] if p["id"] in ids]
         new = T.apply(self.icp, props)
-        leads = [r for r in self.s.list("leads") if r["_status"] in OPEN_STATES + ("nurture",)]
-        return {"proposals": props, "changes": T.what_if(leads, new, score)}
+        return {"proposals": props, "changes": T.what_if(self.rescorable(), new, score)}
+
+    def rescorable(self):
+        return [r for r in self.s.list("leads") if r["_status"] in OPEN_STATES + ("nurture",)]
 
     @atomic
     def apply_icp(self, who, ids, expect_version):
@@ -1053,11 +1056,11 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
                 "conflicts": [clean(r) for r in self.s.list("conflicts")], "sync_log": [clean(r) for r in self.s.list("sync_log")],
                 "sync": {"policy": self.policy(), "at": self.s.setting("synced_at"), "fields": FIELDS},
                 "team": {"plan": self.team, "version": self.team_version(), "versions": [clean(r) for r in self.s.list("team_versions")],
-                         "given": self._given()},
+                         "given": self._given(), "arrivals": past_arrivals()},
+                "rules": {"banned": BANNED, "max_words": MAX_WORDS, "holidays": sorted(Q.HOLIDAYS), "tz": Q.TZ},
                 "desk": self.desk_context(),
                 "alerts": [dict(c) for c in self.adapters["slack"].calls], "deliveries": [dict(c) for c in self.adapters["webhooks"].calls],
-                "limits": {k: list(v) for k, v in LIMITS.items()}, "event_types": list(EVENTS), "schema_version": self.s.schema_version(),
-                "desk_view": getattr(self, "desk_view", None)}
+                "limits": {k: list(v) for k, v in LIMITS.items()}, "event_types": list(EVENTS), "schema_version": self.s.schema_version()}
 
 
     def state(self, who):
@@ -1072,6 +1075,6 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
 
 
 def demo_run(path=":memory:"):
-    """The recorded demo week (demo.py); kept importable from here."""
+    """The sample demo week (demo.py); kept importable from here."""
     from .demo import demo_run as f
     return f(path)
