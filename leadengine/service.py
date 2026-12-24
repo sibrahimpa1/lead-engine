@@ -173,7 +173,7 @@ class Service(DeskMixin, TeamMixin, SyncMixin):
         self.keys = ApiKeys(self.s, self.roles)
         self.hooks = WebhookLog(self.s)
         self.limits = RateLimit(self.s.clock, per_minute=120)
-        self.allow_user_header = True
+        self.allow_user_header = False
         self.history = T.history()
         for k, v in DEFAULT_SETTINGS.items():
             if self.s.setting(k) is None:

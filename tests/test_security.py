@@ -44,6 +44,7 @@ def client(s, **kw):
     from fastapi.testclient import TestClient
 
     from leadengine.api import make_app
+    s.allow_user_header = True
     return TestClient(make_app(s), **kw)
 
 

@@ -121,7 +121,9 @@ def test_api_smoke():
     from leadengine.api import make_app
     from leadengine.pipeline import ROOT
 
-    c = TestClient(make_app(Service()))
+    svc = Service()
+    svc.allow_user_header = True
+    c = TestClient(make_app(svc))
     csv_text = (ROOT / "data" / "leads.csv").read_text(encoding="utf-8")
     assert c.post("/api/batches", json={"csv": csv_text, "start": "2026-11-16"}, headers={"X-User": "ivy"}).status_code == 403
     r = c.post("/api/batches", json={"csv": csv_text, "start": "2026-11-16"}, headers={"X-User": "raf"})
