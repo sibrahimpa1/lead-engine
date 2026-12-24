@@ -9,6 +9,7 @@ tolerance is refused, so a captured request can't be replayed later."""
 import hashlib
 import hmac
 import secrets
+import threading
 
 
 def _h(key):
@@ -44,11 +45,19 @@ class ApiKeys:
 class RateLimit:
     """Token bucket: `per_minute` requests a minute per caller, with bursts up to the same number."""
 
+    MAX = 10000  # buckets kept; a full bucket carries no information, so those go first
+
     def __init__(self, clock, per_minute=120):
-        self.clock, self.per_minute, self.buckets = clock, per_minute, {}
+        self.clock, self.per_minute, self.buckets, self.lock = clock, per_minute, {}, threading.Lock()
 
     def take(self, who):
+        with self.lock:
+            return self._take(who)
+
+    def _take(self, who):
         now = self.clock()
+        if len(self.buckets) >= self.MAX and who not in self.buckets:
+            self.buckets = {k: v for k, v in self.buckets.items() if now - v[1] < 60.0} if any(now - v[1] >= 60.0 for v in self.buckets.values()) else {}
         tokens, at = self.buckets.get(who, (float(self.per_minute), now))
         tokens = min(float(self.per_minute), tokens + (now - at) * self.per_minute / 60.0)
         if tokens < 1:
@@ -72,9 +81,11 @@ def verify(secret, timestamp, body: bytes, signature, now, tolerance=300):
         ts = int(timestamp)
     except (TypeError, ValueError):
         return "missing timestamp"
+    if not secret:
+        return "no shared secret is configured"
     if abs(now - ts) > tolerance:
         return f"timestamp {int(now - ts)} s away from now (limit {tolerance} s)"
-    if not hmac.compare_digest(sign(secret, ts, body), signature or ""):
+    if not hmac.compare_digest(sign(secret, ts, body).encode(), (signature or "").encode("utf-8", "replace")):
         return "bad signature"
     return None
 
@@ -88,11 +99,12 @@ class WebhookLog:
 
     def once(self, source, eid):
         """True the first time an event id is accepted from a sender (survives restarts); a repeat is logged as duplicate."""
-        if self.s.x("SELECT 1 FROM webhook_events WHERE source=? AND event_id=? AND outcome='accepted'", (source, eid)).fetchone():
-            self.log(source, eid, "duplicate")
-            return False
-        self.log(source, eid, "accepted")
-        return True
+        with self.s.tx():
+            if self.s.x("SELECT 1 FROM webhook_events WHERE source=? AND event_id=? AND outcome='accepted'", (source, eid)).fetchone():
+                self.log(source, eid, "duplicate")
+                return False
+            self.log(source, eid, "accepted")
+            return True
 
     def recent(self, limit=50):
         return [dict(r) for r in self.s.x("SELECT * FROM webhook_events ORDER BY seq DESC LIMIT ?", (limit,))]

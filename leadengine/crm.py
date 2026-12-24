@@ -46,7 +46,7 @@ class FakeCRM:
             if not changes:
                 op = {"op": "noop", "id": current["id"], "email": email, "fields": []}
             else:
-                current.update(changes)
+                self.contacts[email] = {**current, **changes}
                 op = {"op": "update", "id": current["id"], "email": email, "fields": sorted(changes)}
         self.log.append(op)
         return op
@@ -56,6 +56,59 @@ class FakeCRM:
             self.state.parent.mkdir(parents=True, exist_ok=True)
             self.state.write_text(json.dumps({"contacts": list(self.contacts.values()),
                                               "companies": list(self.companies.values())}, indent=1))
+
+
+class _Table:
+    """Dict-like access to one collection of the service's store."""
+
+    def __init__(self, store, name):
+        self.s, self.name = store, name
+
+    def _clean(self, r):
+        return None if r is None else {k: v for k, v in r.items() if k not in ("_status", "_version")}
+
+    def get(self, key, default=None):
+        r = self.s.get(self.name, key)
+        return default if r is None else self._clean(r)
+
+    def __getitem__(self, key):
+        r = self.get(key)
+        if r is None:
+            raise KeyError(key)
+        return r
+
+    def __setitem__(self, key, value):
+        self.s.put(self.name, key, value)
+
+    def __contains__(self, key):
+        return self.get(key) is not None
+
+    def __len__(self):
+        return sum(self.s.counts(self.name).values())
+
+    def setdefault(self, key, value):
+        if key not in self:
+            self[key] = value
+        return self[key]
+
+    def values(self):
+        return [self._clean(r) for r in self.s.list(self.name)]
+
+
+class StoreCRM(FakeCRM):
+    """The fake CRM kept in the service's database, so the API, the worker and a restart see the same contacts."""
+
+    def __init__(self, store, seed: Path):
+        self.state, self.log = None, []
+        self.contacts, self.companies = _Table(store, "crm_contacts"), _Table(store, "crm_companies")
+        with store.tx():
+            if store.setting("crm_seeded") is None:
+                data = json.loads(seed.read_text())
+                for c in data["contacts"]:
+                    self.contacts[c["email"]] = c
+                for c in data["companies"]:
+                    self.companies[c["domain"]] = c
+                store.set_setting("crm_seeded", True)
 
 
 class HubSpotCRM:

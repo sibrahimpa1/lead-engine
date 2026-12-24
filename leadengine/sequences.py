@@ -10,10 +10,14 @@ every step still waiting.
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from .drafts import check
 
-TZ = {"DE": 1, "NL": 1, "SE": 1, "FR": 1, "ES": 1, "IT": 1, "CZ": 1, "GB": 0, "IE": 0, "US": -5, "CA": -5, "AU": 11}
+# One zone per country, the one with most business there; daylight saving comes with it.
+TZ = {"DE": "Europe/Berlin", "NL": "Europe/Amsterdam", "SE": "Europe/Stockholm", "FR": "Europe/Paris", "ES": "Europe/Madrid",
+      "IT": "Europe/Rome", "CZ": "Europe/Prague", "GB": "Europe/London", "IE": "Europe/Dublin", "US": "America/New_York",
+      "CA": "America/Toronto", "AU": "Australia/Sydney"}
 STEP_DAYS = [0, 3, 7]
 DAILY_CAP = 3          # per rep per day in the demo; 30 to 50 is usual for a warmed mailbox
 STOP = {"replied": "replied", "meeting_booked": "booked a meeting", "unsubscribed": "unsubscribed", "bounced": "bounced"}
@@ -30,6 +34,18 @@ def business_days(start: date, n: int) -> date:
         if d.weekday() < 5 and d.isoformat() not in HOLIDAYS:
             added += 1
     return d
+
+
+def zone(country: str) -> ZoneInfo:
+    return ZoneInfo(TZ.get(country, "UTC"))
+
+
+def at_local(day: date, country: str, hour: int = 9, minute: int = 30) -> dict:
+    """send_at in UTC and the same moment as the lead sees it."""
+    local = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone(country))
+    off = local.utcoffset().total_seconds() / 3600
+    return {"send_at": local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
+            "local": f"{day.isoformat()} {hour:02d}:{minute:02d} UTC{off:+g}"}
 
 
 def follow_ups(lead: dict, first: dict, rep_name: str) -> list:
@@ -56,16 +72,14 @@ def plan(results: list, start: date, cap: int = DAILY_CAP, booked: dict | None =
             continue
         lead, owner = r["lead"], r["route"]["owner"]
         steps = follow_ups(lead, r["draft"], r["route"]["owner_name"])
-        offset = TZ.get(lead["country"], 0)
         out = []
         for i, (draft, days) in enumerate(zip(steps, STEP_DAYS)):
             day = business_days(start, days)
             while per_day.get((owner, day), 0) >= cap:
                 day = business_days(day, 1)
             per_day[(owner, day)] = per_day.get((owner, day), 0) + 1
-            local = datetime(day.year, day.month, day.day, 9, 30, tzinfo=timezone(timedelta(hours=offset)))
             out.append({"n": i + 1, "subject": draft["subject"], "body": draft["body"], "problems": check(draft, lead),
-                        "send_at": local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"), "local": f"{day.isoformat()} 09:30 UTC{offset:+d}",
+                        **at_local(day, lead["country"]),
                         "state": "scheduled", "key": f"{lead['email']}:step{i + 1}"})
         seqs.append({"lead": r["id"], "email": lead["email"], "name": f"{lead['first_name']} {lead['last_name']}", "company": lead["company"],
                      "owner": owner, "score": r["score"]["score"], "state": "awaiting approval", "steps": out})
@@ -87,7 +101,7 @@ def stop(seq: dict, event: str, at: str) -> dict:
     if event not in STOP:
         raise ValueError(event)
     for s in seq["steps"]:
-        if s["state"] == "scheduled":
+        if s["state"] in ("scheduled", "queued"):
             s["state"] = "cancelled"
     seq["state"] = f"stopped: {STOP[event]}"
     seq["stopped_at"] = at

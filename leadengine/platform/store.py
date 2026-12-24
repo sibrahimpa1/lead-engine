@@ -1,6 +1,8 @@
-"""SQLite store. Ordered migrations, each applied once in its own transaction; the same SQL runs on Postgres with the
+"""SQLite store, shared by the API process and the worker process. Every read-then-write runs inside tx(), which takes
+SQLite's write lock first (BEGIN IMMEDIATE), so two processes can't both act on the same old value. Ordered migrations, each applied once in its own transaction; the same SQL runs on Postgres with the
 types noted in schema comments. Records are JSON documents in typed collections, so each product
 keeps its own domain model and still gets history, search by status and a single backup file."""
+import contextlib
 import json
 import os
 import sqlite3
@@ -41,6 +43,11 @@ MIGRATIONS = [
         "CREATE INDEX IF NOT EXISTS records_updated ON records (collection, updated_at)",
         "DROP TABLE IF EXISTS schema_version",
     ]),
+    (4, [  # a worker that dies mid-job gives the job back; an email is claimed before it is sent
+        "ALTER TABLE jobs ADD COLUMN lease_until REAL",
+        """CREATE TABLE IF NOT EXISTS outbox (
+            key TEXT PRIMARY KEY, state TEXT NOT NULL, ref TEXT, at REAL NOT NULL)""",
+    ]),
 ]
 
 
@@ -48,29 +55,65 @@ class Conflict(Exception):
     """Someone else saved the record first."""
 
 
+class Result:
+    def __init__(self, cur):
+        self.rows, self.rowcount, self.lastrowid = cur.fetchall(), cur.rowcount, cur.lastrowid
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return self.rows
+
+    def __iter__(self):
+        return iter(self.rows)
+
+
 class Store:
     def __init__(self, path=":memory:", clock=time.time):
         self.path, self.clock = path, clock
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
         self.db.row_factory = sqlite3.Row
         if path != ":memory:":
             self.db.execute("PRAGMA journal_mode=WAL")
         self.lock = threading.RLock()
+        self._depth = 0
         self.migrate()
+
+    @contextlib.contextmanager
+    def tx(self):
+        """One transaction across threads and processes; nested calls join the outer one. Everything is rolled back on
+        an error, except one marked keep_writes (a refused action must stay in the audit log)."""
+        with self.lock:
+            outer = self._depth == 0
+            if outer:
+                self.db.execute("BEGIN IMMEDIATE")
+            self._depth += 1
+            try:
+                yield self
+            except BaseException as e:
+                if outer:
+                    self.db.execute("COMMIT" if getattr(e, "keep_writes", False) else "ROLLBACK")
+                raise
+            else:
+                if outer:
+                    self.db.execute("COMMIT")
+            finally:
+                self._depth -= 1
 
     def migrate(self):
         """Apply every migration newer than the database, in order, each in its own transaction."""
         with self.lock:
             self.db.execute("CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)")
-            done = {r[0] for r in self.db.execute("SELECT version FROM migrations")}
             applied = []
             for version, statements in MIGRATIONS:
-                if version in done:
-                    continue
-                self.db.execute("BEGIN")
+                self.db.execute("BEGIN IMMEDIATE")  # the API and the worker may start at the same moment
                 try:
+                    if self.db.execute("SELECT 1 FROM migrations WHERE version=?", (version,)).fetchone():
+                        self.db.execute("COMMIT")
+                        continue
                     for sql in statements:
                         self.db.execute(sql)
                     self.db.execute("INSERT INTO migrations VALUES (?,?)", (version, self.clock()))
@@ -85,13 +128,15 @@ class Store:
         return self.x("SELECT MAX(version) FROM migrations").fetchone()[0]
 
     def x(self, sql, args=()):
+        """Run one statement and read all its rows while holding the lock. Threads share the connection, and the same SQL
+        run by a second thread resets a cursor the first is still reading: a setting would come back as missing."""
         with self.lock:
-            return self.db.execute(sql, args)
+            return Result(self.db.execute(sql, args))
 
     # records
     def put(self, collection, id, data, status=None, expect_version=None):
         now = self.clock()
-        with self.lock:
+        with self.tx():
             row = self.db.execute("SELECT version FROM records WHERE collection=? AND id=?", (collection, id)).fetchone()
             if row is None:
                 self.db.execute("INSERT INTO records VALUES (?,?,?,?,1,?,?)", (collection, id, status, json.dumps(data), now, now))
@@ -106,7 +151,10 @@ class Store:
         row = self.x("SELECT * FROM records WHERE collection=? AND id=?", (collection, id)).fetchone()
         return None if row is None else dict(json.loads(row["data"]), _status=row["status"], _version=row["version"])
 
-    def list(self, collection, status=None, limit=500):
+    def delete(self, collection, id):
+        return self.x("DELETE FROM records WHERE collection=? AND id=?", (collection, id)).rowcount == 1
+
+    def list(self, collection, status=None, limit=1000000):
         q, a = "SELECT * FROM records WHERE collection=?", [collection]
         if status:
             q, a = q + " AND status=?", a + [status]

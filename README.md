@@ -141,6 +141,12 @@ rows → normalise → dedupe and merge → enrich (with source) → score (with
 `leadengine/service.py` runs everything as background jobs on the shared platform in
 `leadengine/platform` (SQLite store, ready for Postgres; jobs; roles; audit; adapters; logs).
 
+- **API and worker on one database.** Every read-then-write takes the database's write lock first, so a
+  click, a webhook and the worker don't overwrite each other. A job is leased: if its worker dies, it
+  runs again when the lease ends. An email is claimed in an outbox table before it leaves; when the
+  outcome is unknown (a crash or a timeout mid-send) it goes to the error queue for a person to check,
+  and is never sent again by itself.
+
 - **Single leads** (`POST /api/leads`). The website and chat widget call with an API key for the
   service account and an Idempotency-Key per submission, so a form retry is a no-op. The lead is
   matched against every lead already stored (canonical email), merged when it's the same person,
@@ -173,13 +179,14 @@ rows → normalise → dedupe and merge → enrich (with source) → score (with
   minutes is refused, so a captured request can't be replayed, and a provider retry with the same
   event id is recorded once. A valid event stops the sequence and cancels every waiting step; a
   refused one is audited with the reason.
-- **Webhooks out.** RevOps subscribes an https URL to any of `lead.created`, `lead.hot`,
+- **Webhooks out.** The target must resolve to public addresses only, the connection goes to the address
+  that was checked, and redirects are not followed. RevOps subscribes an https URL to any of `lead.created`, `lead.hot`,
   `sequence.stopped`, `sla.breached`, `icp.changed`. Each delivery is a job keyed by subscription
   and event id, signed in `X-Relay-Signature` over `<X-Relay-Timestamp>.<body>`, and retried with
   backoff when the receiver fails.
 - **API keys and limits.** Keys are stored as hashes, shown once and revocable; each acts as one
-  user. Every caller is rate-limited (429 with Retry-After). Set `LEADS_AUTH=keys` to turn off the
-  demo `X-User` header. Settings have ranges (422 outside them). The schema is a list of ordered
+  user and can't do more than the person who made it. Every caller is rate-limited (429 with
+  Retry-After). The `X-User` header works only with `LEADS_AUTH=demo`. Settings have ranges (422 outside them). The schema is a list of ordered
   migrations, each applied once in its own transaction. A hard bounce during a send stops the
   sequence and parks the send in the error queue.
 - **CRM health** (`reconcile.py`). After people change HubSpot, the reconciliation job lists every
@@ -222,7 +229,9 @@ three ICP proposals after a refused attempt by an SDR.
 
 ```bash
 pip install "fastapi<0.130" "uvicorn<0.40"
-LEADS_SERVICE=1 uvicorn leadengine.api:app          # or: docker compose up (API and worker)
+LEADS_AUTH=demo LEADS_SERVICE=1 uvicorn leadengine.api:app   # demo mode also accepts X-User
+docker compose up                                   # API and worker, API keys only
+docker compose exec relay python -m leadengine key raf       # the first key is made on the server
 python -m leadengine worker                         # background jobs; --once for one tick
 curl -X POST localhost:8000/api/batches -H 'X-User: raf' -H 'Content-Type: application/json' \
      -d "{\"csv\": $(python -c 'import json;print(json.dumps(open("data/leads.csv").read()))')}"
@@ -248,7 +257,7 @@ curl localhost:8000/api/sequences -H 'X-User: ivy'
 | `GET /api/errors`, `POST /api/errors/{job}/retry`, `/drop` | the error queue |
 | `GET /api/audit`, `GET /api/logs`, `GET /api/health` | operations |
 
-Callers send `X-API-Key`; in demo mode `X-User` works too. Live mode for each adapter needs the
+Callers send `X-API-Key`; with `LEADS_AUTH=demo` the `X-User` header works too. Live mode for each adapter needs the
 variables in `.env.example`.
 
 ## Design choices

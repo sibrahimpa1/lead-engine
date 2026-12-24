@@ -16,7 +16,7 @@ class Audit:
         self.s = store
 
     def record(self, actor, action, target=None, detail=None, role=None):
-        with self.s.lock:
+        with self.s.tx():  # two processes appending at once would otherwise fork the chain
             last = self.s.x("SELECT hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
             prev = last[0] if last else GENESIS
             at = self.s.clock()

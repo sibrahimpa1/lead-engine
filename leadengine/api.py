@@ -1,5 +1,6 @@
-"""The lead engine API (FastAPI). Callers send X-API-Key (keys are hashed, shown once, revocable);
-X-User is accepted too unless LEADS_AUTH=keys. Every caller is rate-limited (429 with Retry-After).
+"""The lead engine API (FastAPI). Callers send X-API-Key (keys are hashed, shown once, revocable). Make the first
+one on the server with `python -m leadengine key raf`. The X-User header, which anyone can type, works only with
+LEADS_AUTH=demo. Every caller is rate-limited (429 with Retry-After), and so are failed sign-ins per address.
 Start it with LEADS_SERVICE=1 uvicorn leadengine.api:app
 
     POST /api/leads                   one web-form or chat lead (Idempotency-Key makes a retry a no-op)
@@ -20,31 +21,86 @@ Start it with LEADS_SERVICE=1 uvicorn leadengine.api:app
     GET  /api/export/{leads|sequences|audit}.csv
     POST /api/reconcile               compare HubSpot with the engine; POST /api/issues/{id}/fix
     GET  /api/errors                  the error queue; POST /api/errors/{job}/retry|drop
+    GET  /api/health                  the process is up; GET /api/ready: the database takes writes
 """
 import os
 import time
 
 try:
     from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
-    from fastapi.responses import PlainTextResponse
+    from fastapi.concurrency import run_in_threadpool
+    from fastapi.responses import JSONResponse, PlainTextResponse
 except ImportError:
     FastAPI = None
 
+from .platform.access import RateLimit
 from .platform.auth import Forbidden
 from .platform.store import Conflict
-from .service import Service
+from .service import DEFAULT_SETTINGS, Service, bare
+
+
+MAX_BODY = 2_000_000  # bytes; a CSV of 5000 leads fits
+HEADERS = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
+           "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'"}
+
+
+class Limits:
+    """ASGI middleware: refuses bodies over MAX_BODY (declared or streamed) and adds security headers to every answer."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        docs = scope["path"] in ("/docs", "/redoc")   # FastAPI's own pages load scripts from a CDN
+
+        async def send2(message):
+            if message["type"] == "http.response.start":
+                have = {k.lower() for k, _ in message["headers"]}
+                message["headers"] = list(message["headers"]) + [(k.lower().encode(), v.encode()) for k, v in HEADERS.items()
+                                                                 if k.lower().encode() not in have and not (docs and k.startswith("Content-Sec"))]
+            await send(message)
+
+        body, more = b"", True
+        while more:   # read first, so a handler never starts on a body that turns out too large
+            m = await receive()
+            if m["type"] == "http.disconnect":
+                return
+            body += m.get("body", b"")
+            more = m.get("more_body", False)
+            if len(body) > MAX_BODY:
+                return await JSONResponse({"detail": f"The request is larger than {MAX_BODY} bytes."}, 413)(scope, receive, send2)
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await self.app(scope, replay, send2)
 
 
 def make_app(svc=None):
     from .platform.logs import RECENT
 
     svc = svc or Service()
-    app = FastAPI(title="Relay lead engine API", version="3.0")
+    app = FastAPI(title="Relay lead engine API", version="4.0")
+    app.add_middleware(Limits)
+    strangers = RateLimit(svc.s.clock, per_minute=30)
 
-    def identity(x_api_key: str = Header(None), x_user: str = Header(None)):
+    def refuse(request, detail):
+        """A failed sign-in or a badly signed event: 401, and 429 when one address keeps trying."""
+        wait = strangers.take(request.client.host if request.client else "?")
+        if wait:
+            raise HTTPException(429, "Too many failed requests.", headers={"Retry-After": str(max(1, int(wait + 0.99)))})
+        raise HTTPException(401, detail)
+
+    def identity(request: Request, x_api_key: str = Header(None), x_user: str = Header(None)):
         who = svc.keys.verify(x_api_key) if x_api_key else (x_user if svc.allow_user_header else None)
         if not who or who not in svc.roles.users:
-            raise HTTPException(401, "Send X-API-Key (or X-User in demo mode).")
+            refuse(request, "Send X-API-Key.")
         wait = svc.limits.take(who)
         if wait:
             raise HTTPException(429, "Too many requests.", headers={"Retry-After": str(max(1, int(wait + 0.99)))})
@@ -63,29 +119,50 @@ def make_app(svc=None):
             raise HTTPException(422, str(e))
 
     def version(if_match):
-        return int(if_match.strip('"W/')) if if_match else None
+        if not if_match:
+            return None
+        try:
+            return int(if_match.strip('"W/'))
+        except ValueError:
+            raise HTTPException(400, "If-Match must be the version number.")
+
+    def need(body, *keys):
+        """Required fields of a JSON body, else 422 naming the missing one."""
+        for k in keys:
+            if k not in body:
+                raise HTTPException(422, f"missing {k}")
+        return [body[k] for k in keys]
 
     def read(who):
         guard(svc.roles.require, who, "read")
 
     @app.get("/api/health")
     def health():
-        return {"ok": True, "schema": svc.s.schema_version(), "jobs": svc.jobs.counts(), "audit": svc.audit.verify()}
+        return {"ok": True}
+
+    @app.get("/api/ready")
+    def ready():
+        """503 until this process can write to the database (a full disk or a stuck lock shows here)."""
+        try:
+            svc.s.set_setting("ready_at", svc.s.clock())
+        except Exception:
+            raise HTTPException(503, "The database does not take writes.")
+        return {"ok": True, "schema": svc.s.schema_version()}
 
     @app.post("/api/batches")
     def batch(body: dict = Body(...), x_user: str = Depends(identity)):
-        r = guard(svc.ingest, x_user, body["csv"], body.get("source", "api"), body.get("start") or time.strftime("%Y-%m-%d", time.gmtime(svc.s.clock())))
+        r = guard(svc.ingest, x_user, need(body, "csv")[0], body.get("source", "api"), body.get("start") or time.strftime("%Y-%m-%d", time.gmtime(svc.s.clock())))
         svc.jobs.run_due()
         return r
 
     @app.get("/api/sequences")
     def sequences(x_user: str = Depends(identity)):
         read(x_user)
-        return svc.snapshot()["sequences"]
+        return [bare(r) | {"version": r["_version"], "_status": r["_status"]} for r in svc.s.list("sequences")]
 
     @app.post("/api/sequences/{lead}/approve")
-    def approve(lead: str, x_user: str = Depends(identity)):
-        return guard(svc.approve, x_user, lead)
+    def approve(lead: str, x_user: str = Depends(identity), if_match: str = Header(None)):
+        return guard(svc.approve, x_user, lead, expect_version=version(if_match))
 
     @app.post("/api/sequences/{lead}/stop")
     def stop(lead: str, body: dict = Body(default={}), x_user: str = Depends(identity)):
@@ -100,10 +177,13 @@ def make_app(svc=None):
 
     @app.post("/api/events")
     async def events(request: Request, x_signature: str = Header(default=""), x_timestamp: str = Header(default=None)):
+        body = await request.body()
         try:
-            return svc.webhook(await request.body(), x_signature, x_timestamp)
+            return await run_in_threadpool(svc.webhook, body, x_signature, x_timestamp)
         except PermissionError as e:
-            raise HTTPException(401, f"Refused: {e}.")
+            refuse(request, f"Refused: {e}.")
+        except ValueError as e:
+            raise HTTPException(422, str(e))
 
     @app.post("/api/leads", status_code=202)
     def new_lead(body: dict = Body(...), x_user: str = Depends(identity), idempotency_key: str = Header(None)):
@@ -126,7 +206,7 @@ def make_app(svc=None):
 
     @app.post("/api/leads/{lid}/reassign")
     def reassign(lid: str, body: dict = Body(...), x_user: str = Depends(identity), if_match: str = Header(None)):
-        r = guard(svc.reassign, x_user, lid, body["rep"], expect_version=version(if_match))
+        r = guard(svc.reassign, x_user, lid, need(body, "rep")[0], expect_version=version(if_match))
         svc.jobs.run_due()
         return {"id": lid, "owner": r["route"]["owner"]}
 
@@ -137,7 +217,7 @@ def make_app(svc=None):
 
     @app.put("/api/sequences/{lead}/steps/{n}")
     def edit_step(lead: str, n: int, body: dict = Body(...), x_user: str = Depends(identity), if_match: str = Header(None)):
-        r = guard(svc.edit_step, x_user, lead, n, body["subject"], body["body"], expect_version=version(if_match))
+        r = guard(svc.edit_step, x_user, lead, n, *need(body, "subject", "body"), expect_version=version(if_match))
         return {"lead": lead, "step": n, "problems": r["steps"][n - 1]["problems"], "version": r["version"]}
 
     @app.get("/api/icp/analysis")
@@ -147,11 +227,11 @@ def make_app(svc=None):
 
     @app.post("/api/icp/what-if")
     def icp_what_if(body: dict = Body(...), x_user: str = Depends(identity)):
-        return guard(svc.icp_what_if, x_user, body["proposals"])
+        return guard(svc.icp_what_if, x_user, need(body, "proposals")[0])
 
     @app.post("/api/icp/apply")
     def icp_apply(body: dict = Body(...), x_user: str = Depends(identity), if_match: str = Header(None)):
-        r = guard(svc.apply_icp, x_user, body["proposals"], version(if_match))
+        r = guard(svc.apply_icp, x_user, need(body, "proposals")[0], version(if_match))
         svc.jobs.run_due()
         return r
 
@@ -162,7 +242,7 @@ def make_app(svc=None):
 
     @app.post("/api/webhooks", status_code=201)
     def subscribe(body: dict = Body(...), x_user: str = Depends(identity)):
-        return guard(svc.subscribe, x_user, body["url"], body.get("events", []))
+        return guard(svc.subscribe, x_user, need(body, "url")[0], body.get("events", []))
 
     @app.delete("/api/webhooks/{sub_id}", status_code=204)
     def unsubscribe(sub_id: int, x_user: str = Depends(identity)):
@@ -170,7 +250,7 @@ def make_app(svc=None):
 
     @app.post("/api/keys", status_code=201)
     def new_key(body: dict = Body(...), x_user: str = Depends(identity)):
-        return guard(svc.create_key, x_user, body["user"], body.get("label", ""))
+        return guard(svc.create_key, x_user, need(body, "user")[0], str(body.get("label", ""))[:80])
 
     @app.delete("/api/keys/{key_id}", status_code=204)
     def revoke_key(key_id: int, x_user: str = Depends(identity)):
@@ -190,7 +270,7 @@ def make_app(svc=None):
     @app.get("/api/issues")
     def issues(x_user: str = Depends(identity)):
         read(x_user)
-        return svc.snapshot()["issues"]
+        return [bare(r) | {"_status": r["_status"]} for r in svc.s.list("issues")]
 
     @app.post("/api/issues/{iid}/fix")
     def fix(iid: str, x_user: str = Depends(identity)):
@@ -209,7 +289,7 @@ def make_app(svc=None):
 
     @app.put("/api/settings/{key}")
     def setting(key: str, body: dict = Body(...), x_user: str = Depends(identity)):
-        guard(svc.update_setting, x_user, key, body["value"])
+        guard(svc.update_setting, x_user, key, need(body, "value")[0])
         return {"ok": True}
 
     @app.get("/api/audit")
@@ -234,11 +314,14 @@ def _service():
 
     logs.setup(stream=sys.stdout)
     svc = Service(Store(os.environ.get("LEADS_DB", "var/leads.db")))
-    svc.allow_user_header = os.environ.get("LEADS_AUTH", "") != "keys"
+    demo = os.environ.get("LEADS_AUTH", "") == "demo"
+    svc.allow_user_header = demo
     if os.environ.get("LEADS_RATE_PER_MINUTE"):
         svc.limits.per_minute = int(os.environ["LEADS_RATE_PER_MINUTE"])
     if os.environ.get("LEADS_WEBHOOK_SECRET"):
         svc.s.set_setting("webhook_secret", os.environ["LEADS_WEBHOOK_SECRET"])
+    elif not demo and svc.s.setting("webhook_secret") == DEFAULT_SETTINGS["webhook_secret"]:
+        svc.s.set_setting("webhook_secret", "")   # the demo secret is public: refuse every event until a real one is set
     return make_app(svc)
 
 

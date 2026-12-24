@@ -1,12 +1,17 @@
 services:
   relay:
     build: .
-    ports: ["8000:8000"]
-    volumes: ["./var:/app/var"]
+    ports: ["127.0.0.1:8000:8000"]   # put a TLS proxy in front before opening it wider
+    volumes: ["relay-data:/app/var"]
     env_file: [{path: .env.example, required: true}, {path: .env, required: false}]
+    restart: unless-stopped
   worker:
     build: .
     command: ["python", "-m", "leadengine", "worker"]
-    volumes: ["./var:/app/var"]
+    volumes: ["relay-data:/app/var"]
     env_file: [{path: .env.example, required: true}, {path: .env, required: false}]
-    depends_on: [relay]
+    healthcheck: {disable: true}
+    restart: unless-stopped
+    depends_on: {relay: {condition: service_healthy}}   # the API runs the migrations first
+volumes:
+  relay-data:

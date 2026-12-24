@@ -2,11 +2,13 @@
 python -m leadengine run FILE.csv [--hubspot] [--claude]   one batch against a real CRM or real drafts
 python -m leadengine worker [--once]   background jobs: intake, speed-to-lead checks, Slack alerts,
                                        outgoing webhooks, sends, rescoring (--once for one tick, as in CI)
+python -m leadengine key USER [LABEL]   make an API key on the server (the first one can't come from the API)
 python -m leadengine tuning   what last quarter's outcomes say about the ICP weights"""
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 from pathlib import Path
 
 from .crm import FakeCRM, HubSpotCRM
@@ -22,10 +24,12 @@ def table(result: dict) -> None:
 
 
 def worker(once: bool, every: float) -> int:
-    """Each tick: queue the scheduled checks (idempotent per slot), then run whatever is due."""
+    """Each tick: queue the scheduled checks (idempotent per slot), then run whatever is due. SIGTERM finishes the
+    job in hand, then stops; a job cut off harder than that is picked up again when its lease ends."""
     import os
+    import signal
     import sys
-    import time
+    import threading
 
     from .platform import logs
     from .platform.store import Store
@@ -33,14 +37,28 @@ def worker(once: bool, every: float) -> int:
 
     logs.setup(stream=sys.stdout)
     svc = Service(Store(os.environ.get("LEADS_DB", "var/leads.db")))
-    while True:
-        svc.schedule()
-        svc.dispatch()
-        ran = svc.jobs.run_due()
-        print(json.dumps({"tick": True, "ran": ran, "jobs": svc.jobs.counts()}, default=str), flush=True)
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    while not stop.is_set():
+        try:
+            svc.schedule()
+            svc.dispatch()
+            ran = []
+            while not stop.is_set():
+                batch = svc.jobs.run_due(limit=1)
+                if not batch:
+                    break
+                ran += batch
+            print(json.dumps({"tick": True, "ran": ran, "jobs": svc.jobs.counts()}, default=str), flush=True)
+        except Exception:  # noqa: BLE001 - a locked database must not end the worker
+            logging.getLogger("worker").exception("tick failed")
+            if once:
+                return 1
         if once:
             return 0
-        time.sleep(every)
+        stop.wait(every)
+    return 0
 
 
 def main(argv=None) -> int:
@@ -57,9 +75,24 @@ def main(argv=None) -> int:
     w.add_argument("--once", action="store_true")
     w.add_argument("--every", type=float, default=30.0)
     sub.add_parser("tuning")
+    k = sub.add_parser("key")
+    k.add_argument("user")
+    k.add_argument("label", nargs="?", default="made on the server")
     args = ap.parse_args(argv)
     if args.cmd == "worker":
         return worker(args.once, args.every)
+    if args.cmd == "key":
+        import os
+
+        from .platform.store import Store
+        from .service import USERS, Service
+        if args.user not in USERS:
+            ap.error(f"unknown user; one of {', '.join(USERS)}")
+        svc = Service(Store(os.environ.get("LEADS_DB", "var/leads.db")))
+        made = svc.keys.create(args.user, args.label, "server")
+        svc.audit.record("server", "key.created", f"key:{made['id']}", {"user": args.user, "label": args.label}, role="system")
+        print(made["key"])
+        return 0
     if args.cmd == "tuning":
         from . import tuning as T
         from .qualify import load_icp

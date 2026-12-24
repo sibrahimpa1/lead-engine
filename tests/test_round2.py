@@ -10,7 +10,7 @@ from leadengine import speed as SP
 from leadengine import tuning as T
 from leadengine.platform.access import sign
 from leadengine.platform.auth import Forbidden
-from leadengine.platform.store import Conflict, Store
+from leadengine.platform.store import MIGRATIONS, Conflict, Store
 from leadengine.qualify import load_icp
 from leadengine.service import EVENTS, Service, demo_run
 
@@ -36,7 +36,7 @@ FORM = {"first_name": "Hana", "last_name": "Novak", "email": "hana.novak@quillpa
 def test_migrations_are_ordered_and_rerun_safely(tmp_path):
     db = tmp_path / "l.db"
     s1 = Store(str(db))
-    assert s1.schema_version() == 3
+    assert s1.schema_version() == MIGRATIONS[-1][0] >= 4
     assert Store(str(db)).migrate() == []
 
 

@@ -2,10 +2,11 @@
 
 Checks run on every draft before it reaches the approval queue:
 - greets the lead by first name and names their company;
-- every number in the draft appears in what the lead told us (no invented facts);
+- every number in the draft is a number the lead gave us (no invented facts);
 - no promises the sales team can't make (discounts, guarantees, "free forever");
 - no template leftovers like {first_name} or [Company];
-- 120 words or fewer.
+- no links (a lead's message could carry one into the draft);
+- a one-line subject, and 120 words or fewer.
 Sending is idempotent: the outbox key is the lead email plus a hash of the approved text.
 """
 from __future__ import annotations
@@ -68,10 +69,19 @@ class ClaudeDrafter:
         return json.loads(next(b.text for b in response.content if b.type == "text"))
 
 
-def check(draft: dict, lead: dict) -> list:
-    """Problems with a draft; an empty list means it can go to a person for approval."""
-    body = draft.get("body", "")
-    text = f"{draft.get('subject', '')}\n{body}"
+NUMBER = re.compile(r"\d[\d,.]*k?", re.ASCII)
+LINK = re.compile(r"https?://|www\.|\b[a-z0-9-]+\.(?:com|net|org|io|co|example|link|ly)/", re.I | re.ASCII)
+
+
+def numbers(text: str) -> list:
+    return [n.rstrip(".,") for n in NUMBER.findall(text)]
+
+
+def check(draft: dict, lead: dict, allow: str = "") -> list:
+    """Problems with a draft; an empty list means it can go to a person for approval.
+    `allow` is extra text whose numbers may be used (meeting times the calendar offered)."""
+    body, subject = draft.get("body", ""), draft.get("subject", "")
+    text = f"{subject}\n{body}"
     low = text.lower()
     problems = []
     if lead["first_name"] and lead["first_name"].lower() not in body.lower():
@@ -79,15 +89,19 @@ def check(draft: dict, lead: dict) -> list:
     core = N.company(lead["company"])            # 'Brightlane Logistics GmbH' -> 'brightlane logistics'
     if core and core not in N.fold(text) and core.split()[0] not in N.fold(text).split():
         problems.append(f"does not mention {lead['company']}")
-    known = f"{lead['message']} {lead['title']} {lead['company']}"
-    for num in re.findall(r"\d[\d,.]*k?", text):
-        if num.rstrip(".,") not in known:
-            problems.append(f"number {num.rstrip('.,')!r} is not in anything the lead told us")
+    known = set(numbers(f"{lead['message']} {lead['title']} {lead['company']} {allow}"))   # whole numbers: "24" is not in "240"
+    for num in dict.fromkeys(numbers(text)):
+        if num not in known:
+            problems.append(f"number {num!r} is not in anything the lead told us")
     for word in BANNED:
         if word in low:
             problems.append(f"makes a promise sales can't make: {word!r}")
     if re.search(r"\{[^}]*\}|\[[A-Z][^\]]*\]", text):
         problems.append("has an unfilled template placeholder")
+    if LINK.search(text):
+        problems.append("contains a link")
+    if not subject.strip() or any(ord(c) < 32 for c in subject):
+        problems.append("the subject must be one line")
     words = len(body.split())
     if words > MAX_WORDS:
         problems.append(f"{words} words, limit is {MAX_WORDS}")

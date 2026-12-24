@@ -3,7 +3,7 @@ roles allowed to do it. Swap the user table for your identity provider (SSO, OAu
 
 
 class Forbidden(Exception):
-    pass
+    keep_writes = True  # the audit entry of a refusal is committed, not rolled back
 
 
 class Roles:

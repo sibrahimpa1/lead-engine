@@ -131,4 +131,6 @@ def test_api_smoke():
     assert c.post(f"/api/sequences/{mine['lead']}/approve", headers={"X-User": "jordan"}).status_code == 403
     assert c.post(f"/api/sequences/{mine['lead']}/approve", headers={"X-User": "amira"}).status_code == 200
     assert c.post("/api/events", content=b'{"type":"replied","email":"x"}', headers={"X-Signature": "bad"}).status_code == 401
-    assert c.get("/api/health").json()["audit"]["ok"]
+    assert c.get("/api/health").json() == {"ok": True}      # no job counts or audit state for strangers
+    assert c.get("/api/ready").json()["ok"]
+    assert c.get("/api/audit", headers={"X-User": "ivy"}).json()["verify"]["ok"]
