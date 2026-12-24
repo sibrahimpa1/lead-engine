@@ -72,8 +72,8 @@ USERS = {"amira": {"name": "Amira Hadzic", "role": "SDR"}, "jordan": {"name": "J
          "forms": {"name": "Web forms (service account)", "role": "Service"}}
 DEFAULT_SETTINGS = {"daily_cap": Q.DAILY_CAP, "max_attempts": 4, "webhook_secret": "demo-secret-not-a-real-key",
                     "sla_hot_minutes": 15, "sla_minutes": 240, "webhook_tolerance_seconds": 300, "rate_per_minute": 120,
-                    "sla_reply_minutes": 30, "company_week_max": 4, "opt_in_countries": "DE", "alert_channel": "#sales-leads"}
-LIMITS = {"sla_reply_minutes": (5, 480), "company_week_max": (1, 50), "daily_cap": (1, 200), "max_attempts": (1, 8), "sla_hot_minutes": (5, 240), "sla_minutes": (15, 2400),
+                    "sla_reply_minutes": 30, "handling_minutes": 3, "company_week_max": 4, "opt_in_countries": "DE", "alert_channel": "#sales-leads"}
+LIMITS = {"sla_reply_minutes": (5, 480), "handling_minutes": (1, 120), "company_week_max": (1, 50), "daily_cap": (1, 200), "max_attempts": (1, 8), "sla_hot_minutes": (5, 240), "sla_minutes": (15, 2400),
           "webhook_tolerance_seconds": (30, 3600), "rate_per_minute": (10, 10000)}
 EVENTS = ("lead.created", "lead.hot", "reply.received", "sequence.stopped", "sla.breached", "icp.changed")
 FORM = {"email": 254, "first_name": 80, "last_name": 80, "company": 120, "title": 120, "country": 2, "phone": 40, "page": 40,

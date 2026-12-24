@@ -15,6 +15,8 @@ contains no client code.
 
 - **Overview.** How far leads get, which region feeds which rep, answers on time, and the person who has
   waited longest.
+- **Next answers.** Each rep's queue on a time line, with the answers that will come too late, and the fewest
+  moves between reps that save them. A manager makes the moves in one click and can undo them.
 - **Desk.** A hot lead is due in 15 minutes, others in 4 business hours, a reply in 30 minutes. Edit the
   draft with the checks running as you type, approve, undo. A lead past its target goes to the sales
   manager once, with a rep who has room.
@@ -30,6 +32,8 @@ contains no client code.
   person, and each can be undone.
 - **Scoring.** Points per industry, size, seniority and intent next to the meetings they led to, proposed
   changes with their evidence, and a what-if on open leads.
+
+![Next answers: two moves put ten of eleven answers on time](docs/screenshots/next-answers.png)
 
 ![The desk: a lead with its draft, score and send check](docs/screenshots/desk.png)
 
@@ -68,7 +72,7 @@ Open the page and sign in with the key, or send it as `X-API-Key`. The routes ar
   worker can't take a running one.
 - **Drafts are checked by code.** Every number must appear in what the lead told us, and discounts or
   guarantees are refused. An approval covers one exact text.
-- **The browser runs the same rules.** The draft check and the team replay are ported to JavaScript, and a
+- **The browser runs the same rules.** The draft check, the team replay and the next-answers plan are ported to JavaScript, and a
   test compares both versions on the same cases.
 - **Webhooks can't reach inside.** The target must resolve to public addresses, the connection goes to the
   address that was checked, and redirects are not followed. Events both ways are signed with a timestamp.
@@ -111,6 +115,8 @@ data/                                            synthetic leads, replies, draft
 - Reply rules are English only. `data/replies.json` is a regression set, not a measure of accuracy.
 - The team replay uses a synthetic month until the desk has 50 leads of its own, and a simple model of how
   long an answer takes. Compare plans with it; don't read it as a forecast.
+- "Next answers" assumes every answer takes the same time (a setting, 3 minutes) and that reps work in order of
+  due time without breaks. It moves nothing by itself.
 - The scoring page compares against a synthetic outcome history on every install.
 - The opt-in rule per country is a setting, not legal advice.
 - SQLite and one worker suit one team. More would need Postgres.

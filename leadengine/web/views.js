@@ -132,10 +132,36 @@ function arrivals() {
   <div class="chart"><svg viewBox="0 0 1000 190" preserveAspectRatio="none" role="img" aria-label="${ds.length} days, at most ${max} leads a day">${[20, 75, 130, 184].map(y => `<path class="rule" d="M0 ${y}H1000"/>`).join("")}<path class="area" d="${up}L1000 184L0 184Z"/><path class="line b" d="${curve(pts(1))}"/><path class="line" d="${up}"/></svg>
   <div class="hit">${ds.map(d => `<i data-tip="${esc(`${day(d)}\n${days[d][0]} leads, ${days[d][1]} hot`)}"></i>`).join("")}</div></div><div class="axis"><span>${day(ds[0]).slice(4)}</span><span>${day(ds[ds.length >> 1]).slice(4)}</span><span>${day(ds[ds.length - 1]).slice(4)}</span></div></section>`;
 }
+function waiting() {                               // everything on the desk, for everyone, as the forecast needs it
+  const n = {}, out = [], minute = s => Math.floor(ms(s) / MIN), add = (id, l, own, due, isLead) => { n[l.id] = (n[l.id] || 0) + 1; out.push({ id, of: l.id, owner: own, due: minute(due), terr: terr(l.lead.country), lead: isLead, fixed: l.route.reason.startsWith("existing account") }); };
+  for (const l of S.leads) if (OPEN.includes(l._status) && l.sla && seqOf(l.id)) add(l.id, l, l.route.owner, l.sla.due, true);
+  for (const r of S.replies) if (r._status === "open" && r.sla) add(r.id, lead(r.lead), r.owner, r.sla.due, false);
+  for (const i of out) if (n[i.of] > 1) i.fixed = true;
+  return out;
+}
+function rescue() {
+  const list = waiting(), t = Math.floor(now() / MIN), p = Rules.rescue(list, S.team.plan, openLoad(), t, +S.settings.handling_minutes || 3);
+  for (const m of p.moves) m.lead = list.find(i => i.id === m.id).of;
+  return { ...p, list, t };
+}
+function board() {                                 // each rep's next answers on a time line, before and after the moves
+  const p = rescue(); if (!p.total) return "";
+  const on = ui.moved && p.moves.length, list = p.list.map(i => { const m = on && p.moves.find(m => m.id === i.id); return m ? { ...i, owner: m.to, moved: true } : i; }), reps_ = S.team.plan.reps, work = +S.settings.handling_minutes || 3;
+  const lanes = Object.keys(reps_).map(k => [k, Rules.lane(reps_[k], list.filter(i => i.owner === k), p.t, work)]), ends = lanes.flatMap(([, rows]) => rows.map(r => r[2] - p.t)).filter(m => m > 0 && m <= 120), span = Math.max(30, Math.ceil(Math.max(0, ...ends) / 15) * 15);
+  const utc = m => stamp(m * MIN), name = i => full(lead(i.of)), n = on ? p.after : p.now, word = n === p.total ? "Everyone is answered on time" : `${p.total - n} will be late`;
+  return `<section class="card board">${cardHead("clock", "Next answers", p.moves.length ? `<span class="end">${seg("Plan", [["", "As it is"], ["1", `With ${p.moves.length} ${p.moves.length === 1 ? "move" : "moves"}`]], on ? "1" : "", "mode")}</span>` : "")}
+  <div class="board-in"><div class="stack"><p class="score"><b>${n}</b> of ${p.total} on time${on ? badge(`+${p.after - p.now}`, "good") : ""}</p><p class="${n === p.total ? "ok" : "late"}">${word}</p>
+  ${p.moves.length ? `<ul class="moves">${p.moves.map(m => `<li><b>${esc(name(p.list.find(i => i.id === m.id)))}</b><span>${esc(first(m.from))}${ic("arrow-right", 1)}${esc(first(m.to))}</span><small>${m.before == null ? "–" : esc(short(utc(m.before)))} → ${esc(short(utc(m.after)))}</small></li>`).join("")}</ul>${btn(p.moves.length === 1 ? "Make the move" : `Make ${p.moves.length} moves`, "move", "", "go", can("lead.reassign") ? "" : "A sales manager moves leads", "zap")}` : ""}</div>
+  <div class="lanes${work / span < 0.045 ? " tiny" : ""}">${lanes.map(([k, rows]) => { const s = Rules.nextOn(reps_[k], p.t), off = s == null ? span : Math.min(span, s - p.t), seen = rows.filter(r => r[2] != null && r[2] - p.t <= span), more = rows.length - seen.length;
+    return `<div class="lane"><a class="who" href="#leads" data-do="whose" data-a="${esc(k)}">${avatar(user(k), 1)}<span>${esc(first(k))}</span></a><div class="rail">${off > 0 ? `<i class="off" data-w="${off / span}" data-tip="${esc(first(k))} ${s == null ? "is away" : `starts ${esc(short(utc(s)))}`}"></i>` : ""}${seen.map(([i, a, d]) => `<a class="blk${d > i.due ? " late" : ""}${i.moved ? " moved" : ""}" href="#desk/${esc(i.id)}" data-x="${(a - p.t) / span}" data-w="${(d - a) / span}" data-tip="${esc(`${name(i)}\nAnswered ${short(utc(d))}, due ${short(utc(i.due))}`)}" aria-label="${esc(`${name(i)}, answered ${short(utc(d))}, due ${short(utc(i.due))}`)}"><span>${esc(initials(name(i)))}</span></a>`).join("")}</div><small>${more ? `${more} later` : ""}</small></div>`; }).join("")}
+  <div class="lane ticks"><span></span><div class="rail">${[0, 1, 2, 3].map(i => `<span data-x="${i / 3}">${utc(p.t + Math.round(span * i / 3)).slice(11)}</span>`).join("")}</div><small></small></div>
+  <div class="legend"><span><i></i>On time</span><span><i class="l"></i>Late</span><span><i class="o"></i>Off shift</span></div></div></div></section>`;
+}
 function home() {
   const list = items(), rows = chosen(), idle = S.leads.filter(l => l._status === "queued").length, c = S.conflicts.filter(c => c._status === "open").length, dead = S.jobs.filter(j => j.status === "dead").length, more = list.slice(1, 6);
   return `${head("Overview", "", `${esc(cap(day(stamp())))}, ${stamp().slice(11)} UTC`)}
   <div class="grid wide fit">${funnel(rows)}${nextUp(list)}</div>
+  ${board()}
   <div class="grid wide fit">${routing(rows)}<section class="card flush">${cardHead("list-checks", "Needs you", list.length ? `<a class="btn sm plain end" href="#desk">All ${list.length}</a>` : "")}<div class="list">${more.map(x => `<a class="item" href="#desk/${esc(x.id)}">${avatar(full(x.lead))}<span class="grow"><b>${esc(full(x.lead))}</b><br><small>${esc(x.tag)}</small></span>${timeBadge(x)}</a>`).join("")}
   ${idle ? `<a class="item" href="#leads" data-do="status" data-a="queued"><span class="avatar">${ic("user-round")}</span><span class="grow"><b>No owner yet</b><br><small>Everyone was full</small></span>${badge(idle, "warn")}</a>` : ""}${c ? `<a class="item" href="#crm"><span class="avatar">${ic("refresh-cw")}</span><span class="grow"><b>CRM conflicts</b><br><small>Changed on both sides</small></span>${badge(c, "accent")}</a>` : ""}${dead ? `<a class="item" href="#admin/jobs"><span class="avatar">${ic("triangle-alert")}</span><span class="grow"><b>Failed jobs</b></span>${badge(dead, "bad")}</a>` : ""}${more.length || c || dead || idle ? "" : `<p class="none">Nothing else</p>`}</div></section></div>
   <div class="grid wide rev fit">${answered(rows)}${arrivals()}</div>`;
@@ -281,7 +307,7 @@ function scoring() {
 
 // ---------- admin ----------
 const SUBS = { contact: "Do not contact", settings: "Settings", imports: "Imports", keys: "API keys", webhooks: "Webhooks", jobs: "Jobs", audit: "Audit log", roles: "Roles", connections: "Connections" };
-const SET = { sla_hot_minutes: "Answer hot leads within, minutes", sla_minutes: "Answer other leads within, minutes", sla_reply_minutes: "Answer replies within, minutes", daily_cap: "Emails per mailbox a day", company_week_max: "Emails to one company a week", opt_in_countries: "Imports need an opt-in in", alert_channel: "Slack channel for alerts", max_attempts: "Tries before a job fails", webhook_tolerance_seconds: "Oldest event accepted, seconds", rate_per_minute: "API requests per minute and user" };
+const SET = { handling_minutes: "One answer takes, minutes", sla_hot_minutes: "Answer hot leads within, minutes", sla_minutes: "Answer other leads within, minutes", sla_reply_minutes: "Answer replies within, minutes", daily_cap: "Emails per mailbox a day", company_week_max: "Emails to one company a week", opt_in_countries: "Imports need an opt-in in", alert_channel: "Slack channel for alerts", max_attempts: "Tries before a job fails", webhook_tolerance_seconds: "Oldest event accepted, seconds", rate_per_minute: "API requests per minute and user" };
 const panel = (icon, title, body, end = "") => `<section class="card flush">${cardHead(icon, title, end ? `<span class="end">${end}</span>` : "")}${body}</section>`;
 const table = (head, rows, none) => rows.length ? `<div class="scroll"><table><thead><tr>${head.map(h => `<th>${h || '<span class="sr">Action</span>'}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${r.map((c, i) => `<td${head[i] ? "" : ' class="r"'}>${c}</td>`).join("")}</tr>`).join("")}</tbody></table></div>` : `<p class="none">${none}</p>`;
 const admins = {

@@ -96,6 +96,54 @@ class TeamMixin:
             raise KeyError(version)
         return self.publish_plan(who, row["plan"], expect_version)
 
+    def waiting(self):
+        """Everything on the desk, as the forecast needs it."""
+        out, lead_of = [], {}
+        at = lambda s: TM.minute(datetime.strptime(s["due"], "%Y-%m-%dT%H:%M"))  # noqa: E731
+        leads = {r["id"]: r for r in self.s.list("leads")}
+        for r in leads.values():
+            if r["_status"] in OPEN_LEADS and r.get("sla") and self.s.get("sequences", r["id"]):
+                out.append((r, r["id"], r["route"]["owner"], at(r["sla"]), True))
+        for r in self.s.list("replies", status="open"):
+            if r.get("sla"):
+                out.append((leads[r["lead"]], r["id"], r["owner"], at(r["sla"]), False))
+        for r, *_ in out:
+            lead_of[r["id"]] = lead_of.get(r["id"], 0) + 1
+        return [{"id": i, "of": r["id"], "owner": o, "due": due, "terr": territory(r["lead"]["country"], self.icp) or None, "lead": is_lead,
+                 "fixed": r["route"]["reason"].startswith("existing account") or lead_of[r["id"]] > 1} for r, i, o, due, is_lead in out]
+
+    def rescue(self, who):
+        """Who will be late in the next hours, and what to move."""
+        self.roles.require(who, "read")
+        items, t = self.waiting(), int(self.s.clock() // 60)
+        plan = TM.rescue(items, self.team, self._open_load(), t, int(self.s.setting("handling_minutes")))
+        of = {i["id"]: i for i in items}
+        iso = lambda m: None if m is None else time.strftime("%Y-%m-%dT%H:%M", time.gmtime(m * 60))  # noqa: E731
+        return {**plan, "moves": [{**m, "lead": of[m["id"]]["of"], "due": iso(of[m["id"]]["due"]), "before": iso(m["before"]), "after": iso(m["after"])} for m in plan["moves"]]}
+
+    @atomic
+    def move(self, who, moves):
+        """Several leads to other reps in one decision, all or none. Each move names the owner it was decided for."""
+        role = self._role(who)
+        if not self.roles.can(who, "lead.reassign"):
+            self._deny(who, "lead.reassign", "leads", f"{role} cannot reassign leads")
+        if not isinstance(moves, list) or not 1 <= len(moves) <= 50 or not all(isinstance(m, dict) and all(isinstance(m.get(k), str) for k in ("lead", "from", "to")) for m in moves):
+            raise ValueError("moves is a list of up to 50, each with lead, from and to")
+        if len({m["lead"] for m in moves}) != len(moves):
+            raise ValueError("a lead can move once")
+        replies = {r["lead"] for r in self.s.list("replies", status="open")}
+        for m in moves:
+            row = self.s.get("leads", m["lead"])
+            if row is None:
+                raise KeyError(m["lead"])
+            if m["to"] not in self.team["reps"] or m["to"] == m["from"]:
+                raise ValueError(f"unknown rep {m['to']}" if m["to"] != m["from"] else "already theirs")
+            if row["route"]["owner"] != m["from"] or row["_status"] not in OPEN_LEADS and m["lead"] not in replies:
+                raise Conflict(f"{row['lead']['first_name']} {row['lead']['last_name']} was answered or moved meanwhile")
+            self._reassign(who, row, m["to"], f"moved by {self.roles.user(who)['name']} to answer in time")
+        self.audit.record(who, "leads.moved", "leads", {"moves": [{k: m[k] for k in ("lead", "from", "to")} for m in moves]}, role=role)
+        return {"moved": len(moves)}
+
     @atomic
     def cover(self, who, rep):
         """Hand a rep's unanswered leads and open replies to whoever the plan picks."""

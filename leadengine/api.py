@@ -20,6 +20,8 @@ Start it with LEADS_SERVICE=1 uvicorn leadengine.api:app
     GET  /api/team                    the plan: hours, absences, shares, rules; PUT publishes (If-Match)
     POST /api/team/try                the last four weeks again under another plan
     POST /api/team/{rep}/cover        hand a rep's open work to the others; POST /api/team/restore/{version}
+    GET  /api/rescue                  who will miss their target in the next hours, and the moves that change it;
+                                      POST /api/leads/move makes several moves, all or none
     POST /api/sync                    two-way CRM sync; GET /api/conflicts, POST /api/conflicts/resolve,
                                       POST /api/sync/log/{id}/undo, PUT /api/sync/policy/{field}
     GET  /                            the web page
@@ -330,6 +332,16 @@ def make_app(svc=None):
     @app.post("/api/team/{rep}/cover")
     def cover(rep: str, x_user: str = Depends(identity)):
         r = guard(svc.cover, x_user, rep)
+        svc.jobs.run_due()
+        return r
+
+    @app.get("/api/rescue")
+    def rescue(x_user: str = Depends(identity)):
+        return guard(svc.rescue, x_user)
+
+    @app.post("/api/leads/move")
+    def move(body: dict = Body(...), x_user: str = Depends(identity)):
+        r = guard(svc.move, x_user, need(body, "moves")[0])
         svc.jobs.run_due()
         return r
 

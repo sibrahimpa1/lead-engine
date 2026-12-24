@@ -103,6 +103,44 @@ const Rules = (() => {
     return pick(null, local.some(v => v.why.startsWith("full")) ? `every ${lead.terr} rep is at capacity: waiting in the queue` : `nobody in ${lead.terr} can take it: waiting in the queue`);
   }
 
+  // ---------- the next hours ----------
+  function lane(rep, items, t, work) {
+    return [...items].sort((a, b) => cmp([a.due, a.id], [b.due, b.id])).map(i => {
+      const on = t === null ? null : nextOn(rep, t);
+      t = on === null ? null : on + work;
+      return [i, on, t];
+    });
+  }
+  const inTime = rows => rows.filter(([i, , done]) => done !== null && done <= i.due).length;
+  function rescue(items, plan, load, t, work, top = 8) {
+    const reps = plan.reps, ks = Object.keys(reps), mine = {}, lanes = {}, moves = [], sum = () => ks.reduce((n, k) => n + inTime(lanes[k]), 0);
+    const times = () => Object.fromEntries(ks.flatMap(k => lanes[k].map(([i, , done]) => [i.id, done])));
+    load = { ...load };
+    for (const k of ks) { mine[k] = items.filter(i => i.owner === k); lanes[k] = lane(reps[k], mine[k], t, work); }
+    const before = times(), now = sum(), openTo = ks.filter(k => !isAway(reps[k], dayOf(reps[k].tz, t)));
+    while (moves.length < top) {
+      let best = null; const ends = times();
+      for (const a of ks) for (const i of mine[a]) {
+        if (i.fixed || i.due <= t || moves.some(m => m.id === i.id)) continue;
+        const left = inTime(lane(reps[a], mine[a].filter(x => x !== i), t, work)) - inTime(lanes[a]);
+        for (const b of openTo) {
+          if (b === a || (load[b] || 0) >= reps[b].capacity || !(plan.rules.help_across || [i.terr, "ALL"].includes(reps[b].territory))) continue;
+          const rows = lane(reps[b], [...mine[b], i], t, work), gain = left + inTime(rows) - inTime(lanes[b]), done = rows.find(r => r[0] === i)[2], key = [-gain, +(ends[i.id] !== null && ends[i.id] <= i.due), done, i.id, b];
+          if (gain > 0 && done !== null && (!best || cmp(key, best[0]) < 0)) best = [key, i, a, b];
+        }
+      }
+      if (!best) break;
+      const [, i, a, b] = best;
+      mine[a] = mine[a].filter(x => x !== i); mine[b] = [...mine[b], i];
+      if (i.lead) { load[a] = (load[a] || 0) - 1; load[b] = (load[b] || 0) + 1; }
+      for (const k of [a, b]) lanes[k] = lane(reps[k], mine[k], t, work);
+      moves.push({ id: i.id, from: a, to: b });
+    }
+    const after = times();
+    for (const m of moves) Object.assign(m, { before: before[m.id], after: after[m.id] });
+    return { total: Object.keys(before).length, now, after: sum(), moves };
+  }
+
   // ---------- a month again ----------
   function simulate(plan, arrivals, targets) {
     const reps = plan.reps, zero = () => Object.fromEntries(Object.keys(reps).map(k => [k, 0]));
@@ -164,6 +202,6 @@ const Rules = (() => {
     const seen = new Set();
     return out.filter(o => { const k = o.kind + (o.rep || o.rule); return !seen.has(k) && seen.add(k); }).slice(0, top);
   }
-  return { check, numbers, fold, company, deskMinutes, assign, simulate, options, change, shift, nextOn, dayOf, isAway, iso, offset, setHolidays: h => { HOLIDAYS = new Set(h); spans.clear(); } };
+  return { check, numbers, fold, company, deskMinutes, lane, rescue, assign, simulate, options, change, shift, nextOn, dayOf, isAway, iso, offset, setHolidays: h => { HOLIDAYS = new Set(h); spans.clear(); } };
 })();
 if (typeof module !== "undefined") module.exports = Rules;

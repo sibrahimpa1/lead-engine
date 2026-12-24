@@ -155,6 +155,9 @@ const local = {
     set(r, "done", { effect: `${full(l)} added as ${n}` }); recheck(); log("reply.referred", "reply:" + id, { lead: n });
   },
   publish(plan) { const v = S.team.version + 1; if (!S.team.versions.length) S.team.versions.push({ id: "1", plan: S.team.plan, by: "", at: "" }); S.team.plan = plan; S.team.version = v; S.team.versions.push({ id: String(v), plan, by: me, at: stamp() }); log("team.published", "team:v" + v); },
+  move(ms_) {
+    for (const m of ms_) { const l = lead(m.lead); if (l.route.owner !== m.from) throw Error(`${full(l)} was moved meanwhile.`); give(l, m.to, `moved by ${user(me)} to answer in time`); log("lead.reassigned", "lead:" + m.lead, { from: m.from, to: m.to }); }
+  },
   cover(k) {
     const load = openLoad(), given = { ...S.team.given }, t = Math.floor(now() / MIN), waiting = new Set(S.replies.filter(r => r._status === "open" && r.owner === k).map(r => r.lead)); let n = 0;
     for (const l of S.leads.filter(l => l.route.owner === k && (OPEN.includes(l._status) || waiting.has(l.id)))) {
@@ -201,7 +204,7 @@ const P = encodeURIComponent, remote = {          // the same actions against th
   consent: (id, how) => call("POST", `/api/leads/${P(id)}/consent`, { how }), suppress: (value, reason) => call("POST", "/api/suppressions", { value, reason }), lift: (id, note) => call("POST", `/api/suppressions/${P(id)}/lift`, { note }),
   answer: (id, subject, body) => call("POST", `/api/replies/${P(id)}/answer`, { subject, body }, rep(id).version), dismiss: id => call("POST", `/api/replies/${P(id)}/dismiss`, {}),
   readAs: (id, kind, until) => call("POST", `/api/replies/${P(id)}/read-as`, { kind, until }, rep(id).version), refer: (id, f) => call("POST", `/api/replies/${P(id)}/refer`, f),
-  publish: plan => call("PUT", "/api/team", { plan }, S.team.version), cover: async k => (await call("POST", `/api/team/${P(k)}/cover`)).moved.length,
+  move: moves => call("POST", "/api/leads/move", { moves }), publish: plan => call("PUT", "/api/team", { plan }, S.team.version), cover: async k => (await call("POST", `/api/team/${P(k)}/cover`)).moved.length,
   resolve: (ids, take, value) => call("POST", "/api/conflicts/resolve", { ids, take, value }), undoSync: id => call("POST", `/api/sync/log/${P(id)}/undo`), policy: (f, p) => call("PUT", `/api/sync/policy/${P(f)}`, { policy: p }),
   async sync() { await call("POST", "/api/sync"); await call("POST", "/api/reconcile"); }, fix: id => call("POST", `/api/issues/${P(id)}/${S.issues.find(i => i.id === id).safe ? "fix" : "resolve"}`, {}),
   icp: ids => call("POST", "/api/icp/apply", { proposals: ids }, S.settings.icp_version), setting: (k, value) => call("PUT", `/api/settings/${P(k)}`, { value }),
@@ -209,7 +212,7 @@ const P = encodeURIComponent, remote = {          // the same actions against th
 };
 const undoRemote = {
   approve: id => call("POST", `/api/sequences/${P(id)}/unapprove`), answer: id => call("POST", `/api/replies/${P(id)}/undo`), dismiss: id => call("POST", `/api/replies/${P(id)}/undo`),
-  reassign: (id, to, was) => call("POST", `/api/leads/${P(id)}/reassign`, { rep: was }), publish: () => call("POST", `/api/team/restore/${S.team.version - 1}`, null, S.team.version),
+  move: moves => call("POST", "/api/leads/move", { moves: moves.map(m => ({ lead: m.lead, from: m.to, to: m.from })) }), reassign: (id, to, was) => call("POST", `/api/leads/${P(id)}/reassign`, { rep: was }), publish: () => call("POST", `/api/team/restore/${S.team.version - 1}`, null, S.team.version),
   lift: async id => { const s = S.suppressions.find(s => s.id === id); return call("POST", "/api/suppressions", { value: s.value, reason: s.reason }); },
 };
 async function call(method, path, body, version) {
@@ -335,7 +338,7 @@ const DO = {
   tip(i) { const o = tips(plan())[i]; editPlan(p => Object.assign(p, Rules.change(p, o))); }, discard() { ui.plan = null; draw(); },
   async publish() { if (await act("publish", [ui.plan], "Plan published")) { ui.plan = null; draw(); } },
   async version(v) { const p = S.team.versions.find(x => x.id === v).plan; if (await act("publish", [p], `Back to version ${v}`)) { ui.plan = null; draw(); } },
-  async again() { try { await load(); } catch (e) { down = !!e.offline; if (down) toast(e.message, null, true); } draw(); },
+  mode(k) { ui.moved = k === "1"; draw(); }, move() { const p = rescue(), m = p.moves.map(({ lead, from, to }) => ({ lead, from, to })); ui.moved = false; if (m.length) return act("move", [m], `${m.length} moved, ${p.after} of ${p.total} on time`); }, async again() { try { await load(); } catch (e) { down = !!e.offline; if (down) toast(e.message, null, true); } draw(); },
   cover: k => act("cover", [k], n => n ? `${n} handed over from ${first(k)}` : "Nobody has room"),
   take(a) { const i = a.lastIndexOf("|"), id = a.slice(0, i), t = a.slice(i + 1); return act("resolve", [[id], t], `${t === "relay" ? "Relay" : "HubSpot"} value kept`); },
   async takeall(t) { const ids = S.conflicts.filter(c => c._status === "open" && ui.rows.has(c.id)).map(c => c.id); if (await act("resolve", [ids, t], `${ids.length} settled`)) ui.rows.clear(); draw(); },

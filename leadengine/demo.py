@@ -222,6 +222,7 @@ WEB = [  # Friday 20 November, as they arrive (UTC)
     ("13:55", "sub_51i", form("Carlos", "Medina", "carlos.medina@solarte.example", "Solarte", "Revenue Operations Manager", "ES", "pricing", "What does it cost for 20 users?")),
     ("14:03", "sub_51j", form("Nadia", "Rahman", "nadia.rahman@northwharf.example", "Northwharf Logistics", "Director of Sales Operations", "GB", "demo",
                               "We have 14 reps in two offices and leads get lost between them. Can you show us the routing?")),
+    ("14:07", "sub_51l", form("Nina", "Park", "nina.park@stoneline.example", "Stoneline Health", "VP Revenue Operations", "US", "demo", "Theo asked me to join. Can we see the routing today?")),
     ("14:06", "sub_51k", form("Julia", "Brandt", "j.brandt@kettwerk.example", "Kettwerk", "Head of Sales", "DE", "demo", "Demo please, ideally next week.", "chat")),
 ]
 MAIL = [

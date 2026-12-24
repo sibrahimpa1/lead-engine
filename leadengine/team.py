@@ -229,6 +229,64 @@ class TeamRouter:
         return {"owner": rep, "owner_name": self.plan["reps"][rep]["name"] if rep else "", "reason": out["reason"], "considered": out["considered"]}
 
 
+# ---------- the next hours ----------
+def lane(rep: dict, items: list, t: int, work: int) -> list:
+    """One rep's waiting items in the order the desk shows them, back to back while on shift: [[item, start, done], ...].
+    start and done are None when the rep is not back within 60 days."""
+    out = []
+    for i in sorted(items, key=lambda i: (i["due"], i["id"])):
+        on = None if t is None else next_on(rep, t)
+        t = None if on is None else on + work
+        out.append([i, on, t])
+    return out
+
+
+def in_time(rows: list) -> int:
+    return sum(1 for i, _, done in rows if done is not None and done <= i["due"])
+
+
+def rescue(items: list, plan: dict, load: dict, t: int, work: int, top: int = 8) -> dict:
+    """Which waiting items will miss their target, and the fewest moves to another rep that change it.
+
+    items: id, owner, due (minute), terr, lead (counts as an open lead), fixed (stays with its owner). Each step takes the one move
+    that gets the most items answered in time overall, so a move that only shifts the delay to someone else is never offered."""
+    reps, load, moves = plan["reps"], dict(load), []
+    mine = {k: [i for i in items if i["owner"] == k] for k in reps}
+    lanes = {k: lane(reps[k], mine[k], t, work) for k in reps}
+    before = {i["id"]: done for rows in lanes.values() for i, _, done in rows}
+    now = sum(in_time(rows) for rows in lanes.values())
+    open_to = [k for k in reps if not away(reps[k], local_day(reps[k], t))]
+    while len(moves) < top:
+        best, ends = None, {i["id"]: done for rows in lanes.values() for i, _, done in rows}
+        for a in reps:
+            for i in mine[a]:
+                if i["fixed"] or i["due"] <= t or any(m["id"] == i["id"] for m in moves):
+                    continue
+                left = in_time(lane(reps[a], [x for x in mine[a] if x is not i], t, work)) - in_time(lanes[a])
+                for b in open_to:
+                    if b == a or load.get(b, 0) >= reps[b]["capacity"] or not (plan["rules"]["help_across"] or reps[b]["territory"] in (i["terr"], "ALL")):
+                        continue
+                    rows = lane(reps[b], mine[b] + [i], t, work)
+                    gain = left + in_time(rows) - in_time(lanes[b])
+                    done = next(d for x, _, d in rows if x is i)
+                    if gain > 0 and done is not None:
+                        key = (-gain, int(ends[i["id"]] is not None and ends[i["id"]] <= i["due"]), done, i["id"], b)   # a late one before one that makes room
+                        if best is None or key < best[0]:
+                            best = (key, i, a, b)
+        if best is None:
+            break
+        _, i, a, b = best
+        mine[a], mine[b] = [x for x in mine[a] if x is not i], mine[b] + [i]
+        if i["lead"]:
+            load[a], load[b] = load.get(a, 0) - 1, load.get(b, 0) + 1
+        lanes[a], lanes[b] = lane(reps[a], mine[a], t, work), lane(reps[b], mine[b], t, work)
+        moves.append({"id": i["id"], "from": a, "to": b})
+    after = {i["id"]: done for rows in lanes.values() for i, _, done in rows}
+    for m in moves:
+        m.update(before=before[m["id"]], after=after[m["id"]])
+    return {"total": len(before), "now": now, "after": sum(in_time(rows) for rows in lanes.values()), "moves": moves}
+
+
 # ---------- a month again ----------
 def simulate(plan: dict, arrivals: list, targets=(15, 240)) -> dict:
     """arrivals: [minute, territory, hot, minutes of work, account owner or None], in order."""
